@@ -12,6 +12,7 @@ import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
 
+from cad_view import EMPTY_SELECTION, CadPreview, MeshSelection, cad_selection
 from compute_broker import BrokerError, SqliteBroker, SupabaseBroker
 from compute_protocol import job_fingerprint, make_job, parse_result
 from pyfea_solver import (
@@ -153,7 +154,12 @@ def mesh_lines(points, faces):
     return segments.reshape(-1, 3)
 
 
-def viewport(mesh: Mesh, result: Result | None, field: str, scale: float,
+def _selected_triangles(faces, selected):
+    keys = set(map(tuple, np.sort(selected, axis=1)))
+    return np.fromiter((tuple(face) in keys for face in np.sort(faces, axis=1)), bool, len(faces))
+
+
+def viewport(mesh: Mesh | CadPreview, result: Result | None, field: str, scale: float,
              show_edges: bool, mesh_id: str) -> go.Figure:
     """Plot exterior triangles and map stress from their owning tetrahedra."""
     points = mesh.nodes if result is None else mesh.nodes + scale * result.displacement_mm
@@ -171,13 +177,20 @@ def viewport(mesh: Mesh, result: Result | None, field: str, scale: float,
         options["cmax"] = max(float(np.max(options["intensity"])), np.finfo(float).tiny)
 
     if field == "Setup":
-        fixed = np.isin(faces, mesh.fixed_nodes).all(axis=1)
-        loaded = np.isin(faces, mesh.load_nodes).all(axis=1)
-        fig = go.Figure(section_mesh(points, faces[~(fixed | loaded)], name="Exterior", **options))
-        fig.add_trace(section_mesh(points, mesh.fixed_faces, color=SUPPORT_COLOR,
-                                   name="Fixed support", lighting={"ambient": 1}, showlegend=True))
-        fig.add_trace(section_mesh(points, mesh.load_faces, color=LOAD_COLOR,
-                                   name="Loaded surface", lighting={"ambient": 1}, showlegend=True))
+        patches = [(mesh.fixed_faces, SUPPORT_COLOR, "Fixed support"),
+                   (mesh.load_faces, LOAD_COLOR, "Loaded surface")]
+        if isinstance(mesh, CadPreview):
+            patches.append((mesh.focus_faces, "#7eb7ff", "Located surface"))
+        taken = np.zeros(len(faces), dtype=bool)
+        traces = []
+        for triangles, color, label in patches:
+            if len(triangles):
+                available = _selected_triangles(faces, triangles) & ~taken
+                taken |= available
+                if available.any():
+                    traces.append(section_mesh(points, faces[available], color=color, name=label,
+                                               lighting={"ambient": 1}, showlegend=True))
+        fig = go.Figure([section_mesh(points, faces[~taken], name="Exterior", **options), *traces])
     else:
         fig = go.Figure(section_mesh(points, faces, name="Exterior", **options))
     if show_edges:
@@ -232,7 +245,9 @@ def result_downloads(mesh: Mesh, result: Result, inputs: RunInputs):
 
 def select_mesh():
     order = st.radio("Element", ["Tet4", "Tet10"], horizontal=True, key="element_order")
-    source = st.radio("Mesh source", ["Example", f"Upload {order} JSON"], horizontal=True)
+    source = st.radio("Mesh source", ["Example", "Upload CAD", "Upload mesh JSON"], horizontal=True)
+    if source == "Upload CAD":
+        return cad_selection(order)
     if source == "Example":
         name = st.selectbox("Example geometry", ["Bracket", "Cantilever"])
         limit = 2 if order == "Tet10" and name == "Bracket" else MAX_REFINEMENT
@@ -240,10 +255,12 @@ def select_mesh():
                                       value=1 if order == "Tet10" else 2)
         try:
             mesh = make_demo(name, refinement)
-            return (promote_mesh(mesh) if order == "Tet10" else mesh), f"{order}:{name}:{refinement}"
+            model = promote_mesh(mesh) if order == "Tet10" else mesh
+            key = f"{order}:{name}:{refinement}"
+            return MeshSelection(model, model, key, key)
         except ValueError as error:
             st.error(str(error))
-            return None, ""
+            return EMPTY_SELECTION
 
     payload = st.file_uploader(f"{order} mesh", type=["json"], help="See the README for the mesh format.",
                                max_upload_size=MAX_UPLOAD_BYTES // (1024 * 1024))
@@ -251,19 +268,21 @@ def select_mesh():
     st.caption(f"Zero-based mesh IDs. Limits are {MAX_UPLOAD_BYTES // 2**20} MiB, "
                f"{nodes:,} nodes and {elements:,} tetrahedra.")
     if payload is None:
-        return None, ""
+        return EMPTY_SELECTION
     try:
         raw = payload.getvalue()
         mesh = load_tet10_mesh(raw) if order == "Tet10" else load_mesh(raw)
-        return mesh, f"{order}:{sha256(raw).hexdigest()}"
+        key = f"{order}:{sha256(raw).hexdigest()}"
+        return MeshSelection(mesh, mesh, key, key)
     except ValueError as error:
         st.error(str(error))
-        return None, ""
+        return EMPTY_SELECTION
 
 
 def setup():
     st.subheader("Analysis setup")
-    mesh, mesh_id = select_mesh()
+    selection = select_mesh()
+    mesh = selection.model
     st.markdown("**Material**")
     material = st.selectbox("Material preset", list(MATERIALS))
     reference_e, reference_nu = MATERIALS[material]
@@ -283,7 +302,7 @@ def setup():
                   for column, axis, default in zip(st.columns(3), "xyz", (0.0, 0.0, -100.0)))
     st.caption("Force is spread over the loaded surface by triangle area. The fixed surface has zero displacement.")
     target, broker, pc_access = choose_compute()
-    inputs = RunInputs(mesh_id, young, poisson, force, target)
+    inputs = RunInputs(selection.job_id, young, poisson, force, target)
     pending = st.session_state.get("pending_run")
     online = False
     if pc_access and pending is None:
@@ -322,7 +341,7 @@ def setup():
         track_pc_run(broker, pending, inputs, mesh)
     elif pending:
         st.caption("Switch to your computer to see the pending job.")
-    return mesh, inputs
+    return selection, inputs
 
 
 def main():
@@ -341,7 +360,8 @@ def main():
     view, controls = st.columns([2.15, 1], gap="medium")
     with controls:
         with st.container(border=True):
-            mesh, inputs = setup()
+            selection, inputs = setup()
+    mesh = selection.model
     accepted = st.session_state.get("accepted_run")
     if accepted is not None and accepted[0] != inputs:
         st.session_state.pop("accepted_run", None)
@@ -349,11 +369,13 @@ def main():
     result = accepted[1] if accepted is not None else None
 
     with view:
-        if mesh is None:
-            st.info("Upload a tetrahedral mesh or select an example to open the model viewer.")
+        if selection.display is None:
+            st.info("Upload a geometry file, open a mesh, or select an example.")
         else:
             st.subheader("Model viewer")
-            st.text(f"{mesh.name}  ·  {len(mesh.nodes):,} nodes  ·  {len(mesh.tetrahedra):,} tetrahedra")
+            summary_mesh = mesh if mesh is not None else selection.display
+            st.text(f"{summary_mesh.name}  ·  {len(summary_mesh.nodes):,} nodes  ·  "
+                    f"{len(summary_mesh.tetrahedra):,} tetrahedra")
             options = ["Setup", "Displacement", "von Mises stress"] if result is not None else ["Setup"]
             field = st.radio("View field", options, index=0 if result is None else 1, horizontal=True)
             show_edges = st.checkbox("Show mesh edges", value=True)
@@ -363,10 +385,12 @@ def main():
                 recommended = min(10_000.0, max(1.0, 0.12 * extent / result.max_displacement_mm))
                 scale = st.slider("Displayed deformation scale", 0.0, float(max(10, np.ceil(recommended * 2))),
                                   float(np.round(recommended, 1)), help="Scales the shape in the viewer only.")
-            st.plotly_chart(viewport(mesh, result, field, scale, show_edges, inputs.mesh_id),
+            model_to_draw = selection.display if field == "Setup" else mesh
+            plotted_result = None if field == "Setup" else result
+            st.plotly_chart(viewport(model_to_draw, plotted_result, field, scale, show_edges, selection.view_id),
                             width="stretch", theme=None, config={"displaylogo": False})
             if field == "Setup":
-                st.caption("Teal marks the fixed surface. Amber marks the loaded surface.")
+                st.caption("Teal marks fixed surfaces. Amber marks loaded surfaces. Blue locates a CAD surface.")
             elif field == "von Mises stress":
                 if mesh.tetrahedra.shape[1] == 10:
                     st.caption("Each colored face shows the highest corner von Mises stress of its element. "

@@ -44,10 +44,34 @@ class StreamlitInterfaceTests(unittest.TestCase):
 
     def test_upload_mode_requires_a_mesh_before_solving(self):
         page = AppTest.from_file(str(APP), default_timeout=30).run()
-        next(widget for widget in page.radio if widget.label == "Mesh source").set_value("Upload Tet4 JSON").run()
+        next(widget for widget in page.radio if widget.label == "Mesh source").set_value("Upload mesh JSON").run()
         self.assertFalse(page.exception)
         self.assertTrue(page.button[0].disabled)
         self.assertEqual(len(page.get("file_uploader")), 1)
+
+    def test_cad_upload_requires_explicit_surface_assignments(self):
+        from test_cad_assign import cantilever_cad
+
+        page = AppTest.from_file(str(APP), default_timeout=30).run()
+        next(widget for widget in page.radio if widget.label == "Mesh source").set_value("Upload CAD").run()
+        self.assertFalse(page.exception)
+        self.assertTrue(next(w for w in page.button if w.label == "Run analysis").disabled)
+        page.file_uploader[0].upload("test.step", b"synthetic STEP upload").run()
+        with patch("cad_mesh.generate_mesh", return_value=cantilever_cad()) as convert:
+            next(w for w in page.button if w.label == "Generate mesh").click().run()
+        convert.assert_called_once_with(b"synthetic STEP upload", ".step", 5.0, stl_scale=1.0)
+        self.assertFalse(page.exception)
+        self.assertEqual(len(page.get("plotly_chart")), 1)
+        self.assertTrue(next(w for w in page.button if w.label == "Run analysis").disabled)
+
+        next(w for w in page.multiselect if w.label == "Fixed surfaces").set_value([10])
+        next(w for w in page.multiselect if w.label == "Loaded surfaces").set_value([20]).run()
+        self.assertFalse(page.exception)
+        run = next(w for w in page.button if w.label == "Run analysis")
+        self.assertFalse(run.disabled)
+        run.click().run()
+        self.assertFalse(page.exception)
+        self.assertEqual(page.metric[2].value, "100 N")
 
     def test_tet10_example_runs_on_website(self):
         page = AppTest.from_file(str(APP), default_timeout=30).run()

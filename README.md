@@ -1,6 +1,6 @@
 # PyFEI
 
-PyFEI provides browser and desktop interfaces for small, linear static finite-element analyses. Both workbenches support Tet4. The browser workbench also supports straight-sided Tet10. Try a bracket or cantilever, set a material and a steady force, and inspect displacement, stress and support reactions.
+PyFEI provides browser and desktop interfaces for small, linear static finite-element analyses. In the browser workbench, import an STL or STEP solid, generate a Tet4 or straight-sided Tet10 mesh, and select fixed and loaded surfaces. The built-in bracket and cantilever are ready to run with Tet4 or Tet10.
 
 ## Browser workbench
 
@@ -9,7 +9,7 @@ python -m pip install -r streamlit/requirements.txt
 python -m streamlit run streamlit/streamlit_app.py
 ```
 
-See the [Streamlit guide](streamlit/README.md) for input meshes, results and hosting instructions.
+See the [Streamlit guide](streamlit/README.md) for CAD import, Gmsh setup, results, and hosting instructions.
 
 ## Use your computer for solves
 
