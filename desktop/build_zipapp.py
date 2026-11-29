@@ -12,6 +12,7 @@ def build(root: Path) -> bytes:
         "__main__.py": root / "desktop" / "pyfei_desktop.py",
         "pyfea_solver.py": root / "streamlit" / "pyfea_solver.py",
         "LICENSE": root / "LICENSE",
+        "NOTICE": root / "NOTICE",
     }
     buffer = BytesIO()
     with ZipFile(buffer, "w", compression=ZIP_DEFLATED, compresslevel=9) as archive:

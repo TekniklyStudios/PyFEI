@@ -5,8 +5,8 @@ import json
 import numpy as np
 
 from pyfea_solver import (
-    MAX_DENSITY_KG_M3, MAX_GRAVITY_M_S2, MAX_PRESSURE_KPA,
-    Environment, Mesh, Result, load_mesh, solve,
+    MAX_DENSITY_KG_M3, MAX_EXPANSION_UM_PER_M_C, MAX_GRAVITY_M_S2, MAX_PRESSURE_KPA,
+    MAX_TEMPERATURE_C, MIN_TEMPERATURE_C, Environment, Mesh, Result, Temperature, load_mesh, solve,
 )
 from tet10 import load_tet10_mesh, solve_tet10
 
@@ -34,9 +34,15 @@ def mesh_payload(mesh: Mesh):
 
 def environment_payload(environment: Environment):
     """Use the same explicit SI inputs in queued jobs and run summaries."""
-    return {"density_kg_m3": environment.density_kg_m3,
-            "gravity_m_s2": list(environment.gravity_m_s2),
-            "pressure_kpa": environment.pressure_kpa}
+    payload = {"density_kg_m3": environment.density_kg_m3,
+               "gravity_m_s2": list(environment.gravity_m_s2),
+               "pressure_kpa": environment.pressure_kpa}
+    if environment.temperature is not None:
+        temperature = environment.temperature
+        payload["temperature"] = {"reference_c": temperature.reference_c,
+                                  "specimen_c": temperature.specimen_c,
+                                  "expansion_um_per_m_c": temperature.expansion_um_per_m_c}
+    return payload
 
 
 def make_job(mesh: Mesh, young_mpa: float, poisson: float, force_n, *,
@@ -59,8 +65,21 @@ def finite_number(value, minimum, maximum):
     return float(value)
 
 
+def _parse_temperature(payload):
+    keys = {"reference_c", "specimen_c", "expansion_um_per_m_c"}
+    if not isinstance(payload, dict) or set(payload) != keys:
+        raise ValueError("Compute job requires reference and specimen temperatures and an expansion coefficient.")
+    return Temperature(
+        reference_c=finite_number(payload["reference_c"], MIN_TEMPERATURE_C, MAX_TEMPERATURE_C),
+        specimen_c=finite_number(payload["specimen_c"], MIN_TEMPERATURE_C, MAX_TEMPERATURE_C),
+        expansion_um_per_m_c=finite_number(payload["expansion_um_per_m_c"],
+                                           -MAX_EXPANSION_UM_PER_M_C, MAX_EXPANSION_UM_PER_M_C),
+    )
+
+
 def _parse_environment(payload):
-    if not isinstance(payload, dict) or set(payload) != {"density_kg_m3", "gravity_m_s2", "pressure_kpa"}:
+    keys = {"density_kg_m3", "gravity_m_s2", "pressure_kpa"}
+    if not isinstance(payload, dict) or set(payload) not in (keys, keys | {"temperature"}):
         raise ValueError("Compute job requires density, XYZ gravity and pressure for its environment.")
     gravity = payload["gravity_m_s2"]
     if not isinstance(gravity, list) or len(gravity) != 3:
@@ -69,6 +88,7 @@ def _parse_environment(payload):
         density_kg_m3=finite_number(payload["density_kg_m3"], 0.0, MAX_DENSITY_KG_M3),
         gravity_m_s2=tuple(finite_number(value, -MAX_GRAVITY_M_S2, MAX_GRAVITY_M_S2) for value in gravity),
         pressure_kpa=finite_number(payload["pressure_kpa"], -MAX_PRESSURE_KPA, MAX_PRESSURE_KPA),
+        temperature=_parse_temperature(payload["temperature"]) if "temperature" in payload else None,
     )
 
 

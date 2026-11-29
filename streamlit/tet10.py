@@ -20,12 +20,14 @@ from pyfea_solver import (
     Mesh,
     Result,
     _add_environment_loads,
+    _add_thermal_loads,
     _array,
     _boundary,
     _elasticity,
     _node_set,
     _readonly,
     _selected_faces,
+    _thermal_strain,
 )
 
 
@@ -234,6 +236,7 @@ def solve_tet10(mesh: Mesh, young_mpa: float, poisson: float, force_n, *,
     its element maximum occurs at a vertex. Displacement maxima are nodal.
     Pressure acts normal to the selected load faces, inward when positive.
     Gravity acts throughout the solid using the supplied uniform mass density.
+    A uniform temperature change creates free isotropic expansion strain.
     """
     if mesh.tetrahedra.ndim != 2 or mesh.tetrahedra.shape[1] != 10:
         raise ValueError("Tet10 analysis requires a validated ten-node mesh.")
@@ -268,6 +271,11 @@ def solve_tet10(mesh: Mesh, young_mpa: float, poisson: float, force_n, *,
     free[(3 * mesh.fixed_nodes[:, None] + np.arange(3)).ravel()] = False
     loads = _surface_force(mesh, total)
     resultant, tolerance = _add_environment_loads(mesh, volume, loads, total, environment)
+    thermal_strain = _thermal_strain(environment.temperature)
+    if thermal_strain.any():
+        # With uniform temperature and affine geometry, B varies linearly and its centroid average is exact.
+        average_operator = _strain_operator(np.full(4, 0.25), gradients)
+        tolerance = max(tolerance, _add_thermal_loads(loads, degrees, average_operator, volume, elastic, thermal_strain))
     displacement = np.zeros(count)
     try:
         with warnings.catch_warnings():
@@ -288,7 +296,7 @@ def solve_tet10(mesh: Mesh, young_mpa: float, poisson: float, force_n, *,
     peak_equivalent = np.full(len(mesh.tetrahedra), -np.inf)
     for corner in np.eye(4):
         strain = (_strain_operator(corner, gradients) @ local_displacement).squeeze(-1)
-        stress = strain @ elastic.T
+        stress = (strain - thermal_strain) @ elastic.T
         equivalent = _von_mises(stress)
         if not np.isfinite(equivalent).all():
             raise ValueError("The solution produced a nonfinite stress.")

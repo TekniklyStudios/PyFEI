@@ -5,7 +5,7 @@ import unittest
 
 import numpy as np
 
-from pyfea_solver import Environment, make_demo, solve
+from pyfea_solver import Environment, Temperature, make_demo, solve
 from tet10 import promote_mesh, solve_tet10
 
 
@@ -66,3 +66,60 @@ class EnvironmentTests(unittest.TestCase):
             with self.subTest(environment=environment):
                 with self.assertRaisesRegex(ValueError, error):
                     solve(self.linear, 69_000.0, 0.33, [0, 0, 0], environment=environment)
+
+    def test_uniform_temperature_recovers_exact_axial_expansion_with_a_clamp(self):
+        # For nu = 0, unit axial virtual traction produces an affine field u_x ∝ x.
+        # Its work on the thermal solution yields the exact mean end displacement alpha * dT * L.
+        coefficient, change = 12.0, 50.0
+        for mesh, solver in ((self.linear, solve), (self.quadratic, solve_tet10)):
+            order = mesh.tetrahedra.shape[1]
+            with self.subTest(order=order):
+                result = solver(mesh, 1000.0, 0.0, [0, 0, 0],
+                                environment=Environment(temperature=Temperature(20.0, 20.0 + change, coefficient)))
+                # End face triangles have equal areas in this fixture. For a quadratic triangle,
+                # the face-average displacement is the mean at the three midside nodes.
+                faces = mesh.load_faces if order == 4 else mesh.load_faces[3::4]
+                self.assertAlmostEqual(result.displacement_mm[faces, 0].mean(), coefficient * 1e-6 * change * 100)
+                np.testing.assert_allclose(result.displacement_mm[mesh.fixed_nodes], 0.0, atol=1e-14)
+                np.testing.assert_allclose(result.reaction_n, 0.0, atol=1e-9)
+                self.assertLess(result.residual_n, 1e-9)
+                self.assertGreater(result.max_von_mises_mpa, 0.0)
+                if order == 4:
+                    # Equal-volume Tet4 cells with no external axial traction have zero average axial stress.
+                    self.assertAlmostEqual(result.stress_mpa[:, 0].mean(), 0.0)
+
+    def test_cooling_reverses_expansion_and_thermal_and_mechanical_loads_add(self):
+        external_force = [20.0, 0.0, -10.0]
+        for mesh, solver in ((self.linear, solve), (self.quadratic, solve_tet10)):
+            order = mesh.tetrahedra.shape[1]
+            with self.subTest(order=order):
+                heat = Environment(temperature=Temperature(20.0, 60.0, 23.0))
+                cool = Environment(temperature=Temperature(20.0, -20.0, 23.0))
+                expansion = solver(mesh, 69_000.0, 0.33, [0, 0, 0], environment=heat)
+                contraction = solver(mesh, 69_000.0, 0.33, [0, 0, 0], environment=cool)
+                mechanical = solver(mesh, 69_000.0, 0.33, external_force)
+                combined = solver(mesh, 69_000.0, 0.33, external_force, environment=heat)
+                np.testing.assert_allclose(contraction.displacement_mm, -expansion.displacement_mm, atol=1e-12)
+                np.testing.assert_allclose(contraction.von_mises_mpa, expansion.von_mises_mpa, atol=1e-10)
+                np.testing.assert_allclose(combined.displacement_mm,
+                                           mechanical.displacement_mm + expansion.displacement_mm, atol=1e-12)
+                np.testing.assert_allclose(combined.reaction_n, -np.array(external_force), atol=1e-9)
+                if order == 4:
+                    np.testing.assert_allclose(combined.stress_mpa, mechanical.stress_mpa + expansion.stress_mpa,
+                                               atol=1e-10)
+
+    def test_no_temperature_difference_preserves_mechanical_result(self):
+        for mesh, solver in ((self.linear, solve), (self.quadratic, solve_tet10)):
+            with self.subTest(order=mesh.tetrahedra.shape[1]):
+                expected = solver(mesh, 1000.0, 0.0, [10, 0, 0])
+                unchanged = solver(mesh, 1000.0, 0.0, [10, 0, 0],
+                                   environment=Environment(temperature=Temperature(100.0, 100.0, 30.0)))
+                np.testing.assert_array_equal(unchanged.displacement_mm, expected.displacement_mm)
+                np.testing.assert_array_equal(unchanged.stress_mpa, expected.stress_mpa)
+
+    def test_invalid_temperature_is_rejected(self):
+        for temperature, expected in ((Temperature(20.0, -274.0, 23.0), "Temperatures"),
+                                      (Temperature(20.0, 30.0, float("nan")), "coefficient")):
+            with self.subTest(temperature=temperature):
+                with self.assertRaisesRegex(ValueError, expected):
+                    solve(self.linear, 69_000.0, 0.33, [0, 0, 0], environment=Environment(temperature=temperature))

@@ -16,19 +16,19 @@ from cad_view import EMPTY_SELECTION, CadPreview, MeshSelection, cad_selection
 from compute_broker import BrokerError, SqliteBroker, SupabaseBroker
 from compute_protocol import environment_payload, job_fingerprint, make_job, parse_result
 from pyfea_solver import (
-    MAX_DENSITY_KG_M3, MAX_ELEMENTS, MAX_GRAVITY_M_S2, MAX_NODES, MAX_PRESSURE_KPA,
-    MAX_REFINEMENT, MAX_UPLOAD_BYTES, STRESS_COMPONENTS, Environment, Mesh, Result,
-    load_mesh, make_demo, solve,
+    MAX_DENSITY_KG_M3, MAX_ELEMENTS, MAX_EXPANSION_UM_PER_M_C, MAX_GRAVITY_M_S2, MAX_NODES,
+    MAX_PRESSURE_KPA, MAX_REFINEMENT, MAX_TEMPERATURE_C, MAX_UPLOAD_BYTES, MIN_TEMPERATURE_C,
+    STRESS_COMPONENTS, Environment, Mesh, Result, Temperature, load_mesh, make_demo, solve,
 )
 from result_playback import playback_html
 from tet10 import MAX_TET10_ELEMENTS, MAX_TET10_NODES, load_tet10_mesh, promote_mesh, solve_tet10
 
 
 MATERIALS = {
-    "Aluminum · illustrative": (69_000.0, 0.33, 2700.0),
-    "Steel · illustrative": (200_000.0, 0.30, 7850.0),
-    "PLA · illustrative, isotropic": (3_000.0, 0.35, 1240.0),
-    "Custom": (69_000.0, 0.33, 2700.0),
+    "Aluminum · illustrative": (69_000.0, 0.33, 2700.0, 23.0),
+    "Steel · illustrative": (200_000.0, 0.30, 7850.0, 12.0),
+    "PLA · illustrative, isotropic": (3_000.0, 0.35, 1240.0, 68.0),
+    "Custom": (69_000.0, 0.33, 2700.0, 23.0),
 }
 SUPPORT_COLOR = "#49cfc7"
 LOAD_COLOR = "#ffb866"
@@ -287,7 +287,31 @@ def select_mesh():
         return EMPTY_SELECTION
 
 
-def environment_controls(material: str, reference_density: float) -> Environment:
+def temperature_controls(material: str, reference_expansion: float) -> Temperature | None:
+    if not st.checkbox("Enable temperature change", key="temperature_enabled"):
+        return None
+    left, right = st.columns(2)
+    reference = left.number_input(
+        "Reference (°C)", min_value=MIN_TEMPERATURE_C, max_value=MAX_TEMPERATURE_C,
+        value=20.0, step=1.0, format="%.2f", key="temperature_reference_c",
+        help="The temperature at which the model has zero thermal strain.",
+    )
+    specimen = right.number_input(
+        "Specimen (°C)", min_value=MIN_TEMPERATURE_C, max_value=MAX_TEMPERATURE_C,
+        value=20.0, step=1.0, format="%.2f", key="temperature_specimen_c",
+        help="The final uniform temperature throughout the part.",
+    )
+    expansion = st.number_input(
+        "Linear expansion coefficient (µm/(m·°C))", min_value=-MAX_EXPANSION_UM_PER_M_C,
+        max_value=MAX_EXPANSION_UM_PER_M_C, value=reference_expansion, step=1.0, format="%.3f",
+        key=f"temperature_expansion_{material}",
+        help="The preset is illustrative. Use the coefficient for your material and temperature range.",
+    )
+    st.caption(f"Temperature change {specimen - reference:+.2f} °C. The expansion model uses constant material properties.")
+    return Temperature(reference, specimen, expansion)
+
+
+def environment_controls(material: str, reference_density: float, reference_expansion: float) -> Environment:
     with st.expander("Environment"):
         mode = st.selectbox("Gravity", ["Off", "Earth (−Z)", "Custom"], key="gravity_mode")
         gravity = (0.0, 0.0, 0.0)
@@ -310,9 +334,10 @@ def environment_controls(material: str, reference_density: float) -> Environment
             value=0.0, step=1.0, format="%.3f", key="environment_pressure_kpa",
             help="Acts normal to the loaded surfaces. Positive pushes inward. Negative pulls outward. Zero turns it off.",
         )
-        st.caption("Gravity and pressure add to the applied force. Set the force components to zero for an environment-only run.")
+        temperature = temperature_controls(material, reference_expansion)
+        st.caption("Set all force components to zero to solve with environment effects alone.")
     return Environment(density_kg_m3=density if any(gravity) else 0.0,
-                       gravity_m_s2=gravity, pressure_kpa=pressure)
+                       gravity_m_s2=gravity, pressure_kpa=pressure, temperature=temperature)
 
 
 def setup():
@@ -321,7 +346,7 @@ def setup():
     mesh = selection.model
     st.markdown("**Material**")
     material = st.selectbox("Material preset", list(MATERIALS))
-    reference_e, reference_nu, reference_density = MATERIALS[material]
+    reference_e, reference_nu, reference_density, reference_expansion = MATERIALS[material]
     a, b = st.columns(2)
     if material == "Custom":
         young = a.number_input("Young’s modulus (MPa)", min_value=0.01, max_value=1.0e7,
@@ -337,7 +362,7 @@ def setup():
                                       value=default, step=1.0, format="%.2f")
                   for column, axis, default in zip(st.columns(3), "xyz", (0.0, 0.0, -100.0)))
     st.caption("Force is spread over the loaded surface by triangle area. The fixed surface has zero displacement.")
-    environment = environment_controls(material, reference_density)
+    environment = environment_controls(material, reference_density, reference_expansion)
     target, broker, pc_access = choose_compute()
     inputs = RunInputs(selection.job_id, young, poisson, force, target, environment)
     pending = st.session_state.get("pending_run")
@@ -437,8 +462,10 @@ def main():
                 html = playback_html(figure, mesh.nodes, scale * result.displacement_mm, edges, autoplay=autoplay)
                 st.iframe(html, height=555, alt="3D analysis result playback")
                 st.session_state["playback_result"] = result
-                st.caption("Playback shows 21 snapshots from zero to full applied load. "
-                           "The analysis is linear and static.")
+                if inputs.environment.temperature is None:
+                    st.caption("Playback shows 21 snapshots from zero to full applied load. The analysis is static.")
+                else:
+                    st.caption("Playback scales the loads and temperature change together over 21 static snapshots.")
             if field == "Setup":
                 st.caption("Teal marks fixed surfaces. Amber marks loaded surfaces. Blue locates a CAD surface.")
             elif field == "von Mises stress":

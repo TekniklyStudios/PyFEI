@@ -50,9 +50,13 @@ The workbench uses small-strain linear elasticity in mm, N and MPa and applies a
 
 Expand **Environment** in **Analysis setup** to change gravity and pressure. **Earth (−Z)** uses 9.80665 m/s² along the global negative Z axis. **Custom** lets you enter an XYZ acceleration vector. Density controls the solid's weight and starts at the material preset's illustrative value. Change it to match the actual material.
 
-**Pressure difference (kPa)** acts perpendicular to each selected loaded face. Positive pressure pushes inward and negative pressure pulls outward. Gravity and pressure add to the XYZ force. Set all three force components to zero for an environment-only run. The **Run JSON** download records the environment used for the solve.
+**Pressure difference (kPa)** acts perpendicular to each selected loaded face. Positive pressure pushes inward and negative pressure pulls outward.
 
-The result viewer plays the prepared frames from zero to full load. Use the player controls to pause, replay, or inspect a frame. The frame percentage scales the combined linear static response and the result metrics and downloads report full load.
+Enable **Temperature** to model expansion or contraction of the entire solid. Enter the stress-free reference temperature and uniform specimen temperature in °C. The linear thermal expansion coefficient is entered in µm/(m·°C) and starts at the selected material's illustrative value. A positive temperature change usually expands the part. Fixed supports can restrain that expansion and create stress. Use a reference temperature that matches the model's unloaded, stress-free geometry. The structural solver takes the temperature directly as an input.
+
+Gravity, pressure and thermal expansion affect the same solution as the XYZ force. Set all three force components to zero for an environment-only run. The **Run JSON** download records the environment used for the solve.
+
+The result viewer plays the prepared frames from zero to full load. Use the player controls to pause, replay, or inspect a frame. The frame percentage scales the combined linear static response, including the temperature change. The metrics and downloads report the full solution.
 
 ## Tests
 

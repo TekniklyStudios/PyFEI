@@ -1,0 +1,9 @@
+PyFEI
+Copyright (c) 2026 TekniklyStudios and contributors
+
+This version is distributed under the GNU General Public License, version 2
+only (GPL-2.0-only). See LICENSE for the full terms and warranty disclaimer.
+
+Optional external tools and dependencies carry their own license terms.
+See streamlit/README.md for Gmsh and the full desktop release for its
+CalculiX attribution and corresponding source.

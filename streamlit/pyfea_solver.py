@@ -24,6 +24,9 @@ MAX_REFINEMENT = 3
 MAX_DENSITY_KG_M3 = 100_000.0
 MAX_GRAVITY_M_S2 = 1_000.0
 MAX_PRESSURE_KPA = 10_000.0
+MIN_TEMPERATURE_C = -273.15
+MAX_TEMPERATURE_C = 2_000.0
+MAX_EXPANSION_UM_PER_M_C = 1_000.0
 STRESS_COMPONENTS = ("xx", "yy", "zz", "xy", "yz", "xz")
 
 # Face vertices point out of a positive-volume tetrahedron.
@@ -45,12 +48,22 @@ class Mesh:
 
 
 @dataclass(frozen=True)
+class Temperature:
+    """Uniform specimen temperature measured from a stress-free reference."""
+
+    reference_c: float
+    specimen_c: float
+    expansion_um_per_m_c: float
+
+
+@dataclass(frozen=True)
 class Environment:
-    """Uniform material density and global gravity, plus pressure on loaded faces."""
+    """Gravity, pressure on the load faces, and optional uniform thermal expansion."""
 
     density_kg_m3: float = 0.0
     gravity_m_s2: tuple[float, float, float] = (0.0, 0.0, 0.0)
     pressure_kpa: float = 0.0
+    temperature: Temperature | None = None
 
 
 @dataclass(frozen=True)
@@ -344,6 +357,37 @@ def _add_environment_loads(
     return resultant, 1e-6 * max(1.0, load_scale)
 
 
+def _thermal_strain(temperature: Temperature | None) -> np.ndarray:
+    strain = np.zeros(6)
+    if temperature is None:
+        return strain
+    if not isinstance(temperature, Temperature):
+        raise ValueError("Use a Temperature setting for thermal expansion.")
+    try:
+        reference = float(temperature.reference_c)
+        specimen = float(temperature.specimen_c)
+        coefficient = float(temperature.expansion_um_per_m_c)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError("Reference temperature, specimen temperature and expansion coefficient must be numeric.") from error
+    if not (MIN_TEMPERATURE_C <= reference <= MAX_TEMPERATURE_C
+            and MIN_TEMPERATURE_C <= specimen <= MAX_TEMPERATURE_C):
+        raise ValueError(f"Temperatures must be between {MIN_TEMPERATURE_C:g} and {MAX_TEMPERATURE_C:g} °C.")
+    if not np.isfinite(coefficient) or abs(coefficient) > MAX_EXPANSION_UM_PER_M_C:
+        raise ValueError(f"The expansion coefficient must be within ±{MAX_EXPANSION_UM_PER_M_C:g} µm/m·°C.")
+    strain[:3] = coefficient * 1e-6 * (specimen - reference)
+    return strain
+
+
+def _add_thermal_loads(loads, degrees, operator, volume, elastic, thermal_strain) -> float:
+    """Integrate Bᵀ C εthermal over affine elements and return a force-balance tolerance."""
+    element_loads = (operator.transpose(0, 2, 1) @ (elastic @ thermal_strain)) * volume[:, None]
+    thermal_loads = np.zeros_like(loads)
+    np.add.at(thermal_loads, degrees.ravel(), element_loads.ravel())
+    loads += thermal_loads
+    # Thermal eigenstrain is internally balanced, even when it produces large local reactions.
+    return 1e-6 * float(np.max(np.abs(thermal_loads)))
+
+
 def solve(mesh: Mesh, young_mpa: float, poisson: float, force_n, *,
           environment: Environment = Environment()) -> Result:
     """Solve static elasticity with fixed translations and area-weighted loading.
@@ -351,6 +395,7 @@ def solve(mesh: Mesh, young_mpa: float, poisson: float, force_n, *,
     The supplied force is the total global XYZ vector applied uniformly over
     the marked load faces. Signed pressure on those faces is inward when
     positive. Gravity uses the supplied mass density throughout the solid.
+    A uniform temperature change creates free isotropic expansion strain.
     Stress is one constant tensor per tetrahedron with components xx, yy, zz,
     xy, yz and xz. The residual is the maximum absolute imbalance among free
     degrees of freedom.
@@ -381,6 +426,9 @@ def solve(mesh: Mesh, young_mpa: float, poisson: float, force_n, *,
     free[fixed] = False
     loads = _surface_force(mesh, total)
     resultant, tolerance = _add_environment_loads(mesh, volume, loads, total, environment)
+    thermal_strain = _thermal_strain(environment.temperature)
+    if thermal_strain.any():
+        tolerance = max(tolerance, _add_thermal_loads(loads, degrees, b, volume, d, thermal_strain))
     displacement = np.zeros(count)
     try:
         with warnings.catch_warnings():
@@ -397,7 +445,7 @@ def solve(mesh: Mesh, young_mpa: float, poisson: float, force_n, *,
         raise ValueError("The solution failed the force balance check. Review mesh quality and supports.")
 
     strain = (b @ displacement[degrees, None]).squeeze(-1)
-    stress = strain @ d.T
+    stress = (strain - thermal_strain) @ d.T
     sx, sy, sz, txy, tyz, txz = stress.T
     vm = np.sqrt(
         0.5 * ((sx - sy) ** 2 + (sy - sz) ** 2 + (sz - sx) ** 2)

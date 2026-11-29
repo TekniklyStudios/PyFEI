@@ -103,6 +103,26 @@ class StreamlitInterfaceTests(unittest.TestCase):
         self.assertEqual(inputs.environment.gravity_m_s2, (15.0, 0.0, 0.0))
         self.assertAlmostEqual(result.reaction_n[0], 28.8 - 2700 * 100 * 24 * 12 * 1e-9 * 15)
 
+    def test_temperature_drives_expansion_and_is_tracked_with_the_result(self):
+        page = AppTest.from_file(str(APP), default_timeout=30).run()
+        next(widget for widget in page.selectbox if widget.label == "Example geometry").select("Cantilever")
+        next(widget for widget in page.number_input if widget.label == "Fz (N)").set_value(0.0)
+        page.checkbox(key="temperature_enabled").check().run()
+        page.number_input(key="temperature_specimen_c").set_value(55.0)
+        next(button for button in page.button if button.label == "Run analysis").click().run()
+        self.assertFalse(page.exception)
+        inputs, result = page.session_state["accepted_run"]
+        self.assertEqual(inputs.environment.temperature.specimen_c, 55.0)
+        self.assertEqual(inputs.environment.temperature.expansion_um_per_m_c, 23.0)
+        self.assertGreater(result.max_displacement_mm, 0.05)
+        self.assertGreater(result.max_von_mises_mpa, 0.0)
+        self.assertEqual(len(page.get("iframe")), 1)
+
+        page.number_input(key="temperature_reference_c").set_value(25.0).run()
+        self.assertFalse(page.exception)
+        self.assertFalse(page.metric)
+        self.assertFalse(page.get("iframe"))
+
     def test_local_queue_delivers_verified_results_to_the_viewer(self):
         with TemporaryDirectory() as folder:
             database = Path(folder) / "queue.sqlite3"
