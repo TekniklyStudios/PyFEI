@@ -22,7 +22,7 @@ and optional connection to the public website.
 
 1. Set **Mesh source** to **Upload CAD**. Choose a watertight STL or one closed STEP solid (`.step` or `.stp`). Set the STL source units if needed. STEP is converted to millimeters by the CAD importer.
 2. Choose a target element size and select **Generate mesh**. Use a larger element size if the mesh exceeds the selected solver's limit.
-3. Use **Locate a surface** or **Locate an individual triangle** to identify a boundary. Assign surfaces or specific triangles independently to fixed support and applied force. The same controls can be enabled on an example or an imported mesh JSON.
+3. In **Setup → Exterior**, pick **Surface** or **Triangle**. Click the model or use the dropdown to highlight the boundary in blue. Choose an assignment and click **Assign selection** to apply it. The same controls are available on examples and imported meshes through **Customize fixed and loaded surfaces**.
 4. Set the material and load, then select **Run analysis**. The Tet10 option adds straight-edge midside nodes to the generated mesh.
 
 The CAD path uses separately installed [Gmsh](https://gmsh.info/#Licensing) for meshing. Gmsh is distributed under its own GPL license. For the hosted app, the root `packages.txt` installs the Debian Gmsh program through [Streamlit Community Cloud](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/app-dependencies#apt-get-dependencies). For the local app, install Gmsh on `PATH` or install the official `gmsh` Python distribution in the interpreter that runs Streamlit. Geometry uploads are limited to 4 MiB and STL files to 20,000 triangles. Surface sheets, open STL files, and multi-solid assemblies require separate preparation.
@@ -60,13 +60,13 @@ Gravity, pressure and thermal expansion affect the same solution as the XYZ forc
 
 **View field** shows total and X, Y, or Z displacement, von Mises stress, maximum principal stress, or equivalent elastic strain. The color scale and the low and high values refer to the selected view at 100%. Signed fields keep zero at the center of the color scale. The equivalent elastic strain shown in microstrain is von Mises stress divided by Young’s modulus for this isotropic elastic model. [Equivalent elastic strain definition](https://ansyshelp.ansys.com/public/Views/Secured/corp/v242/en/ans_thry/thy_post12.html)
 
-**Cross-section** cuts the reference mesh on an X, Y or Z plane. Nodal displacement is interpolated on the cut and the cut moves with its material during replay. Stress and strain use the owning element’s values. **Display units** changes the viewer and result readouts between metric and US customary. Inputs and file exports use their labeled units.
+**Cross-section** offers a filled cutaway, an unfilled opening, and a thin slice. Set the plane and its position on the reference mesh. Use the second plane to remove the quadrant where the two cut sides overlap. The view keeps the remaining solid in 3D. Cut surfaces and outlines move with the material during replay. Stress and strain use the owning element’s values. **Display units** changes the viewer and result readouts between metric and US customary. Inputs and file exports use their labeled units.
 
 Playback scales the prescribed conditions from 0% to 100% through 21 static snapshots. **Material strength check** compares the full result to a supplied limit. Use von Mises stress with an appropriate yield strength or maximum principal stress with an appropriate tensile strength. An exceeded limit leaves the elastic results available for diagnosis.
 
 ### Analytical validation presets
 
-Select **Validation presets** to load a bar under tension, cantilever beam, uniaxial stress, free thermal expansion, fully restrained uniaxial expansion, pure shear, or Poisson contraction. Each preset displays its reference equation. Open **\* About this test** to read the setup, purpose, and limitations. After solving, compare the measured result with the equation in the results table.
+Select **Validation presets** to load a bar under tension, cantilever beam, uniaxial stress, free thermal expansion, fully restrained uniaxial expansion, pure shear, or Poisson contraction. Choose a material or enter Young’s modulus and Poisson’s ratio. Each case exposes its axial or tip force, temperature and expansion coefficient, or applied shear strain as appropriate. Open **\* About this test** for the purpose and limitations. The comparison table uses the values from the accepted solve.
 
 ## Tests
 

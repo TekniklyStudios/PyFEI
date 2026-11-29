@@ -34,6 +34,7 @@ class MeshSelection(NamedTuple):
     job_id: str
     view_id: str
     surface_tags: np.ndarray | None = None
+    pick_enabled: bool = False
 
 
 EMPTY_SELECTION = MeshSelection(None, None, "", "")
@@ -76,18 +77,83 @@ def _choose_faces(catalog: SurfaceCatalog, label: str, prefix: str, defaults=(),
         patches = tags[selected == counts].tolist()
     covered = set(patches)
     extra = [index for index in defaults if catalog.tags[index] not in covered]
-    surface_ids = st.multiselect(alias or f"{label} surfaces", list(catalog.labels), default=patches,
-                                 format_func=catalog.labels.__getitem__, key=f"{prefix}:surfaces")
-    show_triangles = st.checkbox(f"Pick individual triangles for {label.lower()}", value=bool(extra),
-                                 key=f"{prefix}:pick-triangles")
+    surface_key, triangle_mode = f"{prefix}:surfaces", f"{prefix}:pick-triangles"
+    if surface_key not in st.session_state:
+        st.session_state[surface_key] = patches
+    if triangle_mode not in st.session_state:
+        st.session_state[triangle_mode] = bool(extra)
+    surface_ids = st.multiselect(alias or f"{label} surfaces", list(catalog.labels),
+                                 format_func=catalog.labels.__getitem__, key=surface_key)
+    show_triangles = st.checkbox(f"Pick individual triangles for {label.lower()}", key=triangle_mode)
     individual = []
     if show_triangles:
+        triangle_key = f"{prefix}:triangles"
+        if triangle_key not in st.session_state:
+            st.session_state[triangle_key] = extra
         individual = st.multiselect(
-            f"{label} triangles", range(len(catalog.triangles)), default=extra,
-            format_func=lambda index: _triangle_label(catalog, index), key=f"{prefix}:triangles",
+            f"{label} triangles", range(len(catalog.triangles)),
+            format_func=lambda index: _triangle_label(catalog, index), key=triangle_key,
         )
     chosen = np.flatnonzero(np.isin(catalog.tags, surface_ids)).tolist()
     return tuple(sorted(set(chosen) | set(individual)))
+
+
+_ASSIGNMENTS = {"Fixed support": "fixed", "Applied force": "loaded", "Pressure": "pressure",
+                "Specimen temperature": "specimen-temperature", "Reference temperature": "reference-temperature"}
+
+
+def _assign_highlighted(key, by, number, assignment):
+    if number is None:
+        return
+    target = _ASSIGNMENTS[assignment]
+    if target == "pressure":
+        st.session_state[f"separate-pressure:{key}"] = True
+    elif target.endswith("-temperature"):
+        st.session_state["temperature_enabled"] = True
+        st.session_state[f"temperature-application:{key}"] = "Selected faces"
+    if by == "Triangle":
+        st.session_state[f"{target}:{key}:pick-triangles"] = True
+    suffix = "triangles" if by == "Triangle" else "surfaces"
+    widget = f"{target}:{key}:{suffix}"
+    st.session_state[widget] = sorted(set(st.session_state.get(widget, ())) | {number})
+
+
+def accept_boundary_hit(selection: MeshSelection, event) -> bool:
+    """Resolve a mouse hit against the active mesh before updating its dropdown."""
+    if not selection.pick_enabled or selection.surface_tags is None or not isinstance(event, dict):
+        return False
+    if event.get("mesh") != selection.view_id:
+        return False
+    triangle = event.get("triangle")
+    if type(triangle) is not int or not 0 <= triangle < len(selection.surface_tags):
+        return False
+    key = selection.view_id
+    if st.session_state.get(f"boundary-by:{key}") == "Triangle":
+        st.session_state[f"boundary-triangle:{key}"] = triangle
+    else:
+        st.session_state[f"boundary-surface:{key}"] = int(selection.surface_tags[triangle])
+    return True
+
+
+def _choose_highlight(catalog: SurfaceCatalog, key: str):
+    by = st.radio("Select by", ("Surface", "Triangle"), horizontal=True, key=f"boundary-by:{key}")
+    if by == "Surface":
+        number = st.selectbox("Select surface", list(catalog.labels), index=None,
+                              format_func=catalog.labels.__getitem__, key=f"boundary-surface:{key}",
+                              placeholder="Click the model or select a surface",
+                              help="Highlights the surface in blue. Use Assign selection to apply it.")
+        located = () if number is None else tuple(np.flatnonzero(catalog.tags == number))
+    else:
+        number = st.selectbox("Select triangle", range(len(catalog.triangles)), index=None,
+                              format_func=lambda index: _triangle_label(catalog, index), key=f"boundary-triangle:{key}",
+                              placeholder="Click the model or select a triangle",
+                              help="Highlights one exterior triangle in blue. Use Assign selection to apply it.")
+        located = () if number is None else (number,)
+    if number is not None:
+        assignment = st.selectbox("Assign to", tuple(_ASSIGNMENTS), key=f"boundary-assignment:{key}")
+        st.button("Assign selection", key=f"assign-boundary:{key}", on_click=_assign_highlighted,
+                  args=(key, by, number, assignment))
+    return located
 
 
 def customize_mesh_selection(selection: MeshSelection, *, cad: bool = False) -> MeshSelection:
@@ -100,19 +166,10 @@ def customize_mesh_selection(selection: MeshSelection, *, cad: bool = False) -> 
         return selection
     st.markdown("**Boundary surfaces**")
     catalog = _catalog(selection)
+    located = _choose_highlight(catalog, key)
     fixed_default, load_default = face_assignment_ids(mesh)
     fixed = _choose_faces(catalog, "Fixed", f"fixed:{key}", fixed_default)
     loaded = _choose_faces(catalog, "Force", f"loaded:{key}", load_default, alias="Loaded surfaces")
-    preview_patch = st.selectbox("Locate a surface", [None, *catalog.labels],
-                                format_func=lambda patch: "Choose a surface" if patch is None else catalog.labels[patch],
-                                key=f"locate:{key}")
-    located = np.flatnonzero(catalog.tags == preview_patch).tolist() if preview_patch is not None else []
-    if st.checkbox("Locate an individual triangle", key=f"locate-triangle:{key}"):
-        preview_id = st.selectbox("Locate a triangle", [None, *range(len(catalog.triangles))],
-                                   format_func=lambda index: "Choose a triangle" if index is None else _triangle_label(catalog, index),
-                                   key=f"locate-triangle-id:{key}")
-        if preview_id is not None:
-            located = [preview_id]
     assigned = set_mesh_faces(mesh, fixed, loaded)
     if mesh.prescribed_dofs and fixed != fixed_default:
         assigned = replace(assigned, prescribed_dofs=())
@@ -123,17 +180,19 @@ def customize_mesh_selection(selection: MeshSelection, *, cad: bool = False) -> 
     revision = sha256(repr((fixed, loaded)).encode("ascii")).hexdigest()
     if not fixed:
         st.caption("Select at least one fixed surface or triangle to constrain the model.")
-    return MeshSelection(assigned, display, f"{selection.job_id}:{revision}", key, catalog.tags)
+    return MeshSelection(assigned, display, f"{selection.job_id}:{revision}", key, catalog.tags, pick_enabled=True)
 
 
 def environment_face_controls(selection: MeshSelection, environment: Environment) -> Environment:
     """Attach independent pressure and temperature boundaries to the current mesh."""
-    if selection.model is None or (environment.pressure_kpa == 0 and environment.temperature is None):
-        return environment
     key = selection.view_id
+    pressure_mode = f"separate-pressure:{key}"
+    has_pressure = environment.pressure_kpa != 0 or st.session_state.get(pressure_mode, False)
+    if selection.model is None or (not has_pressure and environment.temperature is None):
+        return environment
     catalog = _catalog(selection)
     pressure = None
-    if environment.pressure_kpa and st.checkbox("Choose separate pressure surfaces", key=f"separate-pressure:{key}"):
+    if has_pressure and st.checkbox("Choose separate pressure surfaces", key=pressure_mode):
         pressure = _choose_faces(catalog, "Pressure", f"pressure:{key}")
     temperature = environment.temperature
     if temperature is not None:

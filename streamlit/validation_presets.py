@@ -76,6 +76,17 @@ class ValidationRun:
 
 
 @dataclass(frozen=True)
+class ValidationInputs:
+    """The editable material and excitation for a validation case."""
+
+    young_mpa: float = 69_000.0
+    poisson: float = 0.33
+    force_n: float = 0.0
+    temperature: Temperature | None = None
+    shear_strain: float = 0.002
+
+
+@dataclass(frozen=True)
 class ValidationComparison:
     label: str
     actual: float
@@ -84,9 +95,15 @@ class ValidationComparison:
     note: str = ""
 
 
-_RAMP_TEMPERATURE = Temperature(reference_c=20.0, specimen_c=80.0, expansion_um_per_m_c=23.0)
-_PURE_SHEAR_STRAIN = 0.002
-_THERMAL_PRESETS = {"Free thermal expansion", "Fully restrained uniaxial expansion"}
+def validation_defaults(name: str) -> ValidationInputs:
+    """Return the reference input set used when first opening a fixture."""
+    if name == "Cantilever beam":
+        return ValidationInputs(force_n=-100.0)
+    if name in {"Free thermal expansion", "Fully restrained uniaxial expansion"}:
+        return ValidationInputs(temperature=Temperature(20.0, 80.0, 23.0))
+    if name == "Pure shear":
+        return ValidationInputs()
+    return ValidationInputs(force_n=1_000.0)
 
 
 def _symmetry_constraints(mesh: Mesh, *, restrain_far_end=False) -> tuple[tuple[int, int, float], ...]:
@@ -98,12 +115,12 @@ def _symmetry_constraints(mesh: Mesh, *, restrain_far_end=False) -> tuple[tuple[
     return tuple(sorted(rows))
 
 
-def _pure_shear_constraints(mesh: Mesh) -> tuple[tuple[int, int, float], ...]:
+def _pure_shear_constraints(mesh: Mesh, shear_strain: float) -> tuple[tuple[int, int, float], ...]:
     exterior_nodes = np.unique(mesh.boundary_faces)
     centered = mesh.nodes[exterior_nodes] - np.mean([mesh.nodes.min(axis=0), mesh.nodes.max(axis=0)], axis=0)
     x, y, z = centered.T
     # Equal symmetric shear gradients give engineering shear gamma without rigid rotation.
-    displacement = np.column_stack((y, x, np.zeros_like(z))) * (_PURE_SHEAR_STRAIN * 0.5)
+    displacement = np.column_stack((y, x, np.zeros_like(z))) * (shear_strain * 0.5)
     return tuple((int(node), axis, float(value)) for node, point in zip(exterior_nodes, displacement)
                  for axis, value in enumerate(point))
 
@@ -127,7 +144,8 @@ def _cantilever_beam(order: str, refinement: int) -> Mesh:
     return promote_mesh(mesh) if order == "Tet10" else mesh
 
 
-def make_validation_preset(name: str, order: str = "Tet4", refinement: int = 1) -> ValidationRun:
+def make_validation_preset(name: str, order: str = "Tet4", refinement: int = 1, *,
+                           inputs: ValidationInputs | None = None) -> ValidationRun:
     """Make the prescribed fixture, loading, and illustrative material settings."""
     if name not in VALIDATION_PRESETS:
         raise ValueError("Choose an analytical preset from the list.")
@@ -135,8 +153,12 @@ def make_validation_preset(name: str, order: str = "Tet4", refinement: int = 1) 
         raise ValueError("Select Tet4 or Tet10.")
     if type(refinement) is not int or not 1 <= refinement <= MAX_REFINEMENT:
         raise ValueError(f"Mesh refinement must be an integer from 1 to {MAX_REFINEMENT}.")
+    defaults = validation_defaults(name)
+    settings = defaults if inputs is None else inputs
+    properties = {"young_mpa": settings.young_mpa, "poisson": settings.poisson}
     if name == "Cantilever beam":
-        return ValidationRun(_cantilever_beam(order, refinement), (0.0, 0.0, -100.0), Environment())
+        return ValidationRun(_cantilever_beam(order, refinement), (0.0, 0.0, settings.force_n), Environment(),
+                             **properties)
     mesh = make_demo("Cantilever", max(2, refinement) if name == "Pure shear" else refinement)
     dimensions = np.array([100.0, 10.0, 10.0])
     if name == "Pure shear":
@@ -149,21 +171,24 @@ def make_validation_preset(name: str, order: str = "Tet4", refinement: int = 1) 
 
     faces = boundary_face_groups(mesh)
     if name == "Pure shear":
+        if not np.isfinite(settings.shear_strain) or abs(settings.shear_strain) > 0.05:
+            raise ValueError("Use a finite engineering shear strain within ±0.05 for this small-strain fixture.")
         mesh = set_mesh_faces(mesh, tuple(range(len(faces))), ())
-        return ValidationRun(replace(mesh, prescribed_dofs=_pure_shear_constraints(mesh)),
-                             (0.0, 0.0, 0.0), Environment())
+        prescribed = _pure_shear_constraints(mesh, settings.shear_strain)
+        return ValidationRun(replace(mesh, prescribed_dofs=prescribed), (0.0, 0.0, 0.0), Environment(), **properties)
     points = mesh.nodes[faces.reshape(len(faces), -1)]
     fixed = (points == 0.0).all(axis=1).any(axis=1)
     far_end = (points[:, :, 0] == dimensions[0]).all(axis=1)
     fully_restrained = name == "Fully restrained uniaxial expansion"
     if fully_restrained:
         fixed |= far_end
-    load_ids = () if name in _THERMAL_PRESETS else tuple(map(int, np.flatnonzero(far_end)))
+    load_ids = () if defaults.temperature is not None else tuple(map(int, np.flatnonzero(far_end)))
     mesh = set_mesh_faces(mesh, tuple(map(int, np.flatnonzero(fixed))), load_ids)
     mesh = replace(mesh, prescribed_dofs=_symmetry_constraints(mesh, restrain_far_end=fully_restrained))
-    if name in _THERMAL_PRESETS:
-        return ValidationRun(mesh, (0.0, 0.0, 0.0), Environment(temperature=_RAMP_TEMPERATURE))
-    return ValidationRun(mesh, (1_000.0, 0.0, 0.0), Environment())
+    if defaults.temperature is not None:
+        temperature = settings.temperature if settings.temperature is not None else defaults.temperature
+        return ValidationRun(mesh, (0.0, 0.0, 0.0), Environment(temperature=temperature), **properties)
+    return ValidationRun(mesh, (settings.force_n, 0.0, 0.0), Environment(), **properties)
 
 
 def validation_comparisons(name: str, mesh: Mesh, result: Result, young_mpa: float, poisson: float,
@@ -191,7 +216,7 @@ def validation_comparisons(name: str, mesh: Mesh, result: Result, young_mpa: flo
         lateral = result.displacement_mm[:, 1]
         width_change = float(lateral[y == y.max()].mean() - lateral[y == y.min()].mean())
         return (ValidationComparison("Lateral strain", width_change / width, -poisson * stress_reference / young_mpa, "mm/mm"),)
-    if name in _THERMAL_PRESETS and environment.temperature is not None:
+    if name in {"Free thermal expansion", "Fully restrained uniaxial expansion"} and environment.temperature is not None:
         temperature = environment.temperature
         expansion = temperature.expansion_um_per_m_c * 1e-6 * (temperature.specimen_c - temperature.reference_c)
         if name == "Free thermal expansion":
@@ -200,7 +225,12 @@ def validation_comparisons(name: str, mesh: Mesh, result: Result, young_mpa: flo
         return (ValidationComparison("End extension", end_extension, 0.0, "mm"),
                 ValidationComparison("Mean axial stress", axial_stress, -young_mpa * expansion, "MPa"))
     if name == "Pure shear":
-        shear = young_mpa / (2.0 * (1.0 + poisson)) * _PURE_SHEAR_STRAIN
+        # Compare with the prescribed shear that was actually sent to the solver.
+        nodes, prescribed_x = zip(*[(node, displacement) for node, axis, displacement in mesh.prescribed_dofs if axis == 0])
+        y = mesh.nodes[:, 1]
+        y_offset = y[list(nodes)] - 0.5 * (y.min() + y.max())
+        gamma = 2.0 * np.dot(y_offset, prescribed_x) / np.dot(y_offset, y_offset)
+        shear = young_mpa / (2.0 * (1.0 + poisson)) * gamma
         return (ValidationComparison("Mean XY shear stress", float(result.stress_mpa[:, 3].mean()), shear, "MPa"),
-                ValidationComparison("Peak von Mises stress", result.max_von_mises_mpa, np.sqrt(3.0) * shear, "MPa"))
+                ValidationComparison("Peak von Mises stress", result.max_von_mises_mpa, np.sqrt(3.0) * abs(shear), "MPa"))
     return ()

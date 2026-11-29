@@ -29,11 +29,14 @@ body { margin: 0; color: #e3edf6; background: #101e2c; font: 14px system-ui, san
 """
 
 
-def playback_html(figure, nodes, offsets, edges, *, autoplay):
+def playback_html(figure, nodes, offsets, edges, *, autoplay, bounds=None):
     """Send one result and its offsets, with fixed viewport limits for all frames."""
     deformed = nodes + offsets
     lower = np.minimum(nodes.min(axis=0), deformed.min(axis=0))
     upper = np.maximum(nodes.max(axis=0), deformed.max(axis=0))
+    if bounds is not None:
+        lower = np.minimum(lower, bounds[0])
+        upper = np.maximum(upper, bounds[1])
     pad = 0.04 * float(np.max(upper - lower))
     limits = [(float(lo - pad), float(hi + pad)) for lo, hi in zip(lower, upper)]
     figure.update_scenes(xaxis_range=limits[0], yaxis_range=limits[1], zaxis_range=limits[2])

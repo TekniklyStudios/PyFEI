@@ -185,7 +185,7 @@ def assignment_groups(mesh):
     return [(triangles, color, label) for triangles, color, label in groups if triangles is not None and len(triangles)]
 
 
-def viewport(points, faces, edges, units, view_id, *, groups=(), field_data=None) -> go.Figure:
+def viewport(points, faces, edges, units, view_id, *, groups=(), field_data=None, bounds=None) -> go.Figure:
     """Plot exterior triangles and map stress from their owning tetrahedra."""
     options = {"color": "#66839d", "lighting": {"ambient": 0.66, "diffuse": 0.58}}
     if field_data is not None:
@@ -226,6 +226,11 @@ def viewport(points, faces, edges, units, view_id, *, groups=(), field_data=None
                "camera": {"eye": {"x": 1.65, "y": -1.6, "z": 1.15}}},
         uirevision=view_id,
     )
+    if bounds is not None:
+        lower, upper = bounds
+        pad = 0.04 * float(np.max(upper - lower))
+        ranges = [(float(lo - pad), float(hi + pad)) for lo, hi in zip(lower, upper)]
+        fig.update_scenes(xaxis_range=ranges[0], yaxis_range=ranges[1], zaxis_range=ranges[2])
     return fig
 
 
@@ -305,6 +310,7 @@ def select_mesh():
 
 
 def select_validation(order):
+    from validation_controls import validation_inputs
     from validation_presets import VALIDATION_PRESETS, make_validation_preset
 
     name = st.selectbox("Validation preset", tuple(VALIDATION_PRESETS), key="validation_preset")
@@ -321,10 +327,11 @@ def select_validation(order):
     highest = 2 if order == "Tet10" else MAX_REFINEMENT
     refinement = (st.select_slider("Validation mesh refinement", range(lowest, highest + 1), value=min(2, highest),
                                   key=f"validation_refinement:{order}:{name}") if lowest < highest else lowest)
-    run = make_validation_preset(name, order, refinement)
-    st.caption(f"Young’s modulus {run.young_mpa:,.0f} MPa · Poisson ratio {run.poisson:g}")
-    key = f"validation:{order}:{name}:{refinement}"
-    return MeshSelection(run.mesh, run.mesh, key, key), name, run
+    inputs = validation_inputs(name, MATERIALS)
+    run = make_validation_preset(name, order, refinement, inputs=inputs)
+    view_key = f"validation:{order}:{name}:{refinement}"
+    revision = sha256(repr(inputs).encode("utf-8")).hexdigest()
+    return MeshSelection(run.mesh, run.mesh, f"{view_key}:{revision}", view_key), name, run
 
 
 def temperature_controls(material: str, reference_expansion: float) -> Temperature | None:
@@ -469,9 +476,53 @@ def setup():
     return selection, inputs
 
 
-def show_view(selection, result, inputs, units):
+def section_geometry(mesh, units):
+    from cutaway_view import cutaway
     from section_view import plane_section
 
+    mode = st.selectbox("Section display", ("Filled cutaway", "Unfilled cutaway", "Thin slice"),
+                        help="Filled shows the cut surfaces. Unfilled leaves the opening visible. Thin slice shows only the plane.")
+    first_axis, first_position = st.columns(2)
+    axis = "XYZ".index(first_axis.selectbox("Normal axis", tuple("XYZ")))
+    fraction = first_position.slider("Position across part (%)", 0, 100, 50)
+    lower, upper = mesh.nodes.min(axis=0), mesh.nodes.max(axis=0)
+
+    def coordinate(direction, percent):
+        return float(lower[direction] + (upper[direction] - lower[direction]) * percent / 100)
+
+    cut = coordinate(axis, fraction)
+    st.caption(f"Reference plane · {'XYZ'[axis]} = {cut * units.length_factor:.4g} {units.length}")
+    if mode == "Thin slice":
+        return plane_section(mesh, axis, cut), False
+
+    # The first plane removes its high side by default. A second plane limits
+    # removal to where the two discarded half-spaces overlap.
+    flip = st.checkbox("Flip cut side", value=axis == 1, key=f"cut_flip:{axis}")
+    second_axis = second_cut = None
+    second_flip = False
+    if st.checkbox("Remove a quadrant", value=True, help="Remove material only where both cut sides overlap."):
+        direction, position = st.columns(2)
+        options = tuple(item for item in "XYZ" if item != "XYZ"[axis])
+        second_axis = "XYZ".index(direction.selectbox("Second normal axis", options))
+        second_cut = coordinate(second_axis, position.slider("Second position across part (%)", 0, 100, 50))
+        second_flip = st.checkbox("Flip second cut side", value=second_axis == 1,
+                                  key=f"second_cut_flip:{second_axis}")
+        st.caption(f"Second plane · {'XYZ'[second_axis]} = {second_cut * units.length_factor:.4g} {units.length}")
+    return cutaway(mesh, axis, cut, keep_positive=flip, filled=mode == "Filled cutaway", second_axis=second_axis,
+                   second_coordinate_mm=second_cut, second_keep_positive=second_flip), True
+
+
+def cutaway_groups(groups, section, mesh):
+    shell = section.source_face_ids >= 0
+    exterior = mesh.boundary_faces[section.source_face_ids[shell]]
+    clipped = section.triangles[shell]
+    patches = [(clipped[_selected_triangles(exterior, triangles)], color, label)
+               for triangles, color, label in groups]
+    patches.append((section.triangles[~shell], "#91aebf", "Section face"))
+    return patches
+
+
+def show_view(selection, result, inputs, units):
     st.subheader("Model viewer")
     mesh = selection.model
     display = boundary_overlay(selection, inputs.environment)
@@ -495,36 +546,42 @@ def show_view(selection, result, inputs, units):
     points, faces = model.nodes, model.boundary_faces
     offsets = None if active_result is None else result.displacement_mm
     owners = None if active_result is None else mesh.boundary_cells
-    section = None
+    section = bounds = None
+    is_cutaway = False
     if view == "Cross-section":
-        plane, position = st.columns(2)
-        axis = "XYZ".index(plane.selectbox("Normal axis", tuple("XYZ")))
-        lower, upper = float(points[:, axis].min()), float(points[:, axis].max())
-        fraction = position.slider("Position across part (%)", 0, 100, 50)
-        coordinate = lower + fraction / 100 * (upper - lower)
-        st.caption(f"Reference plane · {'XYZ'[axis]} = {coordinate * units.length_factor:.4g} {units.length}")
-        section = plane_section(mesh, axis, coordinate)
+        section, is_cutaway = section_geometry(mesh, units)
+        if is_cutaway:
+            bounds = np.array([mesh.nodes.min(axis=0), mesh.nodes.max(axis=0)]) * units.length_factor
         points, faces, owners = section.points, section.triangles, section.triangle_cells
         if not len(faces):
-            st.info("This plane has no area inside the solid. Move the section toward the part.")
+            st.info("Nothing is visible at this cut position. Move the section toward the part.")
             return
         if offsets is not None:
             offsets = section.interpolate(offsets)
 
     edges = np.empty((0, 2), dtype=int)
-    if show_edges:
+    if is_cutaway:
+        edges = (np.unique(np.vstack((section.edges, section.cap_edges)), axis=0) if show_edges else section.cap_edges)
+    elif show_edges:
         edges = section.edges if section is not None else mesh_edges(faces)
     points = points * units.length_factor
     view_id = f"{selection.view_id}:{view}:{units.length}"
     if active_result is None:
-        groups = assignment_groups(model) if section is None else []
+        groups = assignment_groups(display) if section is None or is_cutaway else []
         if len(groups) > 1 and any(label in {"Pressure", "Specimen temperature", "Reference temperature"}
                                    for _, _, label in groups):
             inspect = st.selectbox("Highlight assignment", ("All assignments", *(group[2] for group in groups)))
             if inspect != "All assignments":
-                groups = [group for group in groups if group[2] == inspect]
-        fig = viewport(points, faces, edges, units, view_id, groups=groups)
-        st.plotly_chart(fig, width="stretch", theme=None, config={"displaylogo": False})
+                groups = [group for group in groups if group[2] in ("Located boundary", inspect)]
+        if is_cutaway:
+            groups = cutaway_groups(groups, section, mesh)
+        fig = viewport(points, faces, edges, units, view_id, groups=groups, bounds=bounds)
+        if view == "Exterior" and selection.pick_enabled:
+            from boundary_picker import show_pickable_chart
+
+            show_pickable_chart(fig, selection)
+        else:
+            st.plotly_chart(fig, width="stretch", theme=None, config={"displaylogo": False})
         return
     field_data = contour(field, result, inputs.young_mpa, units, offsets, owners)
     values, association, unit, signed = field_data
@@ -533,7 +590,7 @@ def show_view(selection, result, inputs, units):
     offsets = offsets * (scale * units.length_factor)
     figure = viewport(points + offsets, faces, edges, units, view_id, field_data=(*field_data, limits))
     autoplay = st.session_state.get("playback_result") is not result
-    st.iframe(playback_html(figure, points, offsets, edges, autoplay=autoplay),
+    st.iframe(playback_html(figure, points, offsets, edges, autoplay=autoplay, bounds=bounds),
               height=555, alt="3D analysis result playback")
     st.session_state["playback_result"] = result
     _, _, low, high = limits
@@ -591,17 +648,7 @@ def show_validation_results(name, mesh, result, inputs, units):
 
 def main():
     st.set_page_config(page_title="PyFEA Workbench", page_icon="🔧", layout="wide")
-    st.markdown(
-        '<style>.block-container{padding-top:2.4rem}.pyfea-title{'
-        'background:#101e2c;border-radius:14px;padding:1.35rem 1.65rem;color:#eff7ff;'
-        'border-top:4px solid #39b9ab;margin-bottom:1.25rem}'
-        '.pyfea-title h1{font-size:2rem;line-height:1.2;padding:0;margin:0 0 .4rem}'
-        '.pyfea-title p{font-size:1rem;color:#c9dae9;margin:0}.pyfea-title span{'
-        'font-size:.875rem;color:#7ee0d4;display:block;margin-bottom:.45rem}</style>'
-        '<header class="pyfea-title"><span>LINEAR STATICS · TET4 / TET10</span>'
-        '<h1>PyFEA Workbench</h1><p>Explore how a supported part responds to a steady load.</p></header>',
-        unsafe_allow_html=True,
-    )
+    st.html("<style>.block-container{padding-top:2.7rem}</style>")
     view, controls = st.columns([2.15, 1], gap="medium")
     with controls:
         with st.container(border=True):
@@ -635,7 +682,6 @@ def main():
         show_strength_check(result, units)
         st.caption("CSV and JSON downloads use mm, N, and MPa.")
         result_downloads(mesh, result, inputs)
-    st.caption("Model assumptions · Small deformation, one uniform isotropic material, and linear elastic statics.")
 
 
 if __name__ == "__main__":

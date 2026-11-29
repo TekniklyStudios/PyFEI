@@ -15,6 +15,12 @@ from validation_presets import VALIDATION_PRESETS
 APP = Path(__file__).resolve().parents[1] / "streamlit_app.py"
 
 
+def playback_config(page):
+    player, = page.get("iframe")
+    settings = player.proto.srcdoc.split("const settings = ", 1)[1]
+    return json.JSONDecoder().raw_decode(settings)[0]
+
+
 class BrowserResultsTests(unittest.TestCase):
     def test_signed_fields_principal_and_elastic_strain(self):
         np.testing.assert_allclose(maximum_principal(np.array([[0., 0., 0., 10., 0., 0.],
@@ -39,12 +45,11 @@ class BrowserResultsTests(unittest.TestCase):
         fields.select("X displacement").run()
         next(w for w in page.selectbox if w.label == "Display units").select("US customary (in, lbf, psi)")
         next(w for w in page.selectbox if w.label == "View geometry").select("Cross-section").run()
+        next(w for w in page.selectbox if w.label == "Section display").select("Thin slice").run()
         self.assertFalse(page.exception)
         self.assertTrue(page.metric[0].value.endswith(" in"))
         self.assertTrue(page.metric[1].value.endswith(" psi"))
-        player, = page.get("iframe")
-        settings = player.proto.srcdoc.split("const settings = ", 1)[1]
-        coordinates = json.JSONDecoder().raw_decode(settings)[0]["nodes"]
+        coordinates = playback_config(page)["nodes"]
         np.testing.assert_allclose(coordinates[0], 50.0 / 25.4)
         next(w for w in page.selectbox if w.label == "Compare stress with").select("Yield strength (von Mises)").run()
         next(w for w in page.number_input if w.label == "Material limit (psi)").set_value(1.0).run()
@@ -68,3 +73,26 @@ class BrowserResultsTests(unittest.TestCase):
         self.assertTrue(page.table)
         report = page.table[0].value
         self.assertEqual(report["Quantity"].tolist(), ["End extension", "Mean axial stress"])
+
+    def test_marked_banner_and_footer_are_absent(self):
+        page = AppTest.from_file(str(APP), default_timeout=30).run()
+        self.assertFalse(page.exception)
+        self.assertFalse(any("pyfea-title" in widget.value for widget in page.markdown))
+        self.assertFalse(any("Model assumptions" in widget.value for widget in page.caption))
+
+    def test_filled_and_unfilled_cutaway_keep_three_dimensional_geometry(self):
+        page = AppTest.from_file(str(APP), default_timeout=30).run()
+        next(w for w in page.button if w.label == "Run analysis").click().run()
+        next(w for w in page.selectbox if w.label == "View field").select("von Mises stress")
+        next(w for w in page.selectbox if w.label == "View geometry").select("Cross-section").run()
+        self.assertFalse(page.exception)
+        self.assertTrue(next(w for w in page.checkbox if w.label == "Remove a quadrant").value)
+        filled = playback_config(page)
+        self.assertTrue(np.all(np.ptp(filled["nodes"], axis=1) > 0))
+        next(w for w in page.checkbox if w.label == "Show mesh edges").uncheck()
+        next(w for w in page.selectbox if w.label == "Section display").select("Unfilled cutaway").run()
+        self.assertFalse(page.exception)
+        open_cut = playback_config(page)
+        self.assertGreater(len(filled["intensity"]), len(open_cut["intensity"]))
+        self.assertTrue(open_cut["edges"], "The cut outline should show with mesh edges hidden.")
+        np.testing.assert_allclose(np.ptp(open_cut["nodes"], axis=1), np.ptp(filled["nodes"], axis=1))
