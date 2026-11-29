@@ -12,19 +12,22 @@ import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
 
-from browser_results import RESULT_FIELDS, UNIT_SYSTEMS, color_limits, contour, principal_field
-from cad_assign import face_assignment_ids
-from cad_view import (EMPTY_SELECTION, CadPreview, MeshSelection, boundary_overlay, cad_selection,
-                      customize_mesh_selection, environment_face_controls)
-from compute_broker import BrokerError, SqliteBroker, SupabaseBroker
-from compute_protocol import environment_payload, job_fingerprint, make_job, parse_result
-from pyfea_solver import (
-    MAX_DENSITY_KG_M3, MAX_ELEMENTS, MAX_EXPANSION_UM_PER_M_C, MAX_GRAVITY_M_S2, MAX_NODES,
-    MAX_PRESSURE_KPA, MAX_REFINEMENT, MAX_TEMPERATURE_C, MAX_UPLOAD_BYTES, MIN_TEMPERATURE_C,
-    STRESS_COMPONENTS, Environment, Mesh, Result, Temperature, load_mesh, make_demo, solve,
-)
-from result_playback import playback_html
-from tet10 import MAX_TET10_ELEMENTS, MAX_TET10_NODES, load_tet10_mesh, promote_mesh, solve_tet10
+from pyfei_startup import workbench_imports
+
+with workbench_imports():
+    from browser_results import RESULT_FIELDS, UNIT_SYSTEMS, color_limits, contour, principal_field
+    from cad_assign import face_assignment_ids
+    from cad_view import (EMPTY_SELECTION, CadPreview, MeshSelection, boundary_overlay, cad_selection,
+                          customize_mesh_selection, environment_face_controls)
+    from compute_broker import BrokerError, SqliteBroker, SupabaseBroker
+    from compute_protocol import environment_payload, job_fingerprint, make_job, parse_result
+    from pyfea_solver import (
+        MAX_DENSITY_KG_M3, MAX_ELEMENTS, MAX_EXPANSION_UM_PER_M_C, MAX_GRAVITY_M_S2, MAX_NODES,
+        MAX_PRESSURE_KPA, MAX_REFINEMENT, MAX_TEMPERATURE_C, MAX_UPLOAD_BYTES, MIN_TEMPERATURE_C,
+        STRESS_COMPONENTS, Environment, Mesh, Result, Temperature, load_mesh, make_demo, solve,
+    )
+    from result_playback import playback_html
+    from tet10 import MAX_TET10_ELEMENTS, MAX_TET10_NODES, load_tet10_mesh, promote_mesh, solve_tet10
 
 
 MATERIALS = {

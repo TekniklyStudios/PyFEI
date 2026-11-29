@@ -274,7 +274,7 @@ def cad_selection(order: str) -> MeshSelection:
     st.caption(f"Generated {len(cad.tetrahedra):,} tetrahedra and {len(labels):,} selectable surfaces.")
     requested = geometry_id, order, name
     cached = st.session_state.get("validated_cad_mesh")
-    if cached is None or cached[0] != requested:
+    if cached is None or cached[0] != requested or not isinstance(cached[1], Mesh):
         try:
             mesh, tags = cad_geometry(cad, order, name)
         except (ValueError, RuntimeError) as error:
