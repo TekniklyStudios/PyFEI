@@ -1,0 +1,6 @@
+.pyfei-local/
+.streamlit/secrets.toml
+.env
+__pycache__/
+*.py[cod]
+.venv/

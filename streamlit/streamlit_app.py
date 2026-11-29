@@ -2,18 +2,23 @@
 
 import csv
 from hashlib import sha256
+from hmac import compare_digest
 from io import StringIO
 import json
+import os
 from typing import NamedTuple
 
 import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
 
+from compute_broker import BrokerError, SqliteBroker, SupabaseBroker
+from compute_protocol import job_fingerprint, make_job, parse_result
 from pyfea_solver import (
     MAX_ELEMENTS, MAX_NODES, MAX_REFINEMENT, MAX_UPLOAD_BYTES,
     STRESS_COMPONENTS, Mesh, Result, load_mesh, make_demo, solve,
 )
+from tet10 import MAX_TET10_ELEMENTS, MAX_TET10_NODES, load_tet10_mesh, promote_mesh, solve_tet10
 
 
 MATERIALS = {
@@ -33,6 +38,103 @@ class RunInputs(NamedTuple):
     young_mpa: float
     poisson: float
     force_n: tuple[float, float, float]
+    target: str
+
+
+class PendingRun(NamedTuple):
+    job_id: str
+    inputs: RunInputs
+    fingerprint: str
+
+
+def setting(name):
+    value = os.environ.get(name)
+    if value is not None:
+        return value
+    try:
+        return st.secrets.get(name, "")
+    except FileNotFoundError:
+        return ""
+
+
+def choose_compute():
+    local_db = os.environ.get("PYFEI_COMPUTE_DB")
+    url = setting("PYFEI_COMPUTE_URL") if not local_db else ""
+    if not local_db and not url:
+        return "Website", None, False
+    target = st.radio("Compute on", ["Website", "Your computer"], index=1 if local_db else 0,
+                      horizontal=True, key="compute_target")
+    if target == "Website":
+        return target, None, False
+    if local_db:
+        try:
+            return target, SqliteBroker(local_db), True
+        except (BrokerError, OSError, ValueError):
+            st.warning("The local job queue is unavailable.")
+            return target, None, False
+
+    access = setting("PYFEI_COMPUTE_ACCESS_CODE")
+    key = setting("PYFEI_COMPUTE_KEY")
+    if not isinstance(access, str) or len(access) < 20 or not key:
+        st.warning("PC compute needs a configured relay and access code.")
+        return target, None, False
+
+    # Keep the configured passphrase on the server. Clear the typed password
+    # as soon as the form callback checks it.
+    access_digest = sha256(access.encode("utf-8")).hexdigest()
+    if st.session_state.get("compute_access") != access_digest:
+        def unlock():
+            candidate = st.session_state.pop("compute_passphrase", "")
+            st.session_state["compute_access"] = (
+                access_digest if compare_digest(candidate.encode("utf-8"), access.encode("utf-8")) else None
+            )
+
+        with st.form("unlock_pc_compute"):
+            st.text_input("PC compute access code", type="password", key="compute_passphrase")
+            st.form_submit_button("Unlock PC compute", on_click=unlock)
+        if "compute_access" in st.session_state:
+            st.warning("That access code did not match.")
+        return target, None, False
+
+    if st.button("Lock PC compute"):
+        for name in ("compute_access", "pending_run", "accepted_run"):
+            st.session_state.pop(name, None)
+        st.rerun()
+    try:
+        return target, SupabaseBroker(url, key), True
+    except (BrokerError, ValueError):
+        st.warning("The PC compute relay settings are invalid.")
+        return target, None, False
+
+
+@st.fragment(run_every=3)
+def track_pc_run(broker, pending: PendingRun, inputs: RunInputs, mesh: Mesh | None):
+    """Refresh the signed-in browser's status without rerunning the viewport."""
+    try:
+        state = broker.status(pending.job_id)
+    except BrokerError:
+        st.warning("The relay is temporarily unavailable. This page will try again.")
+        return
+    if state and state["status"] in ("queued", "running"):
+        st.info("Waiting for your computer…" if state["status"] == "queued"
+                else "Your computer is solving this model…")
+        return
+
+    st.session_state.pop("pending_run", None)
+    if state and state["status"] == "done":
+        if inputs == pending.inputs and mesh is not None:
+            try:
+                result = parse_result(state["result"], pending.fingerprint, mesh)
+                st.session_state["accepted_run"] = (inputs, result)
+            except ValueError as error:
+                st.session_state["pc_notice"] = str(error)
+        else:
+            st.session_state["pc_notice"] = "The prior solve finished. Run again for the current setup."
+    elif state and state.get("error"):
+        st.session_state["pc_notice"] = state["error"]
+    else:
+        st.session_state["pc_notice"] = "The prior compute job expired. Run again when your computer is online."
+    st.rerun()
 
 
 def section_mesh(points, faces, **options):
@@ -114,7 +216,8 @@ def result_downloads(mesh: Mesh, result: Result, inputs: RunInputs):
     element_columns = ["element_id", *[f"{name}_mpa" for name in STRESS_COMPONENTS], "von_mises_mpa"]
     element = np.column_stack((result.stress_mpa, result.von_mises_mpa))
     summary = {"mesh": mesh.name, "mesh_id": inputs.mesh_id, "nodes": len(mesh.nodes),
-               "elements": len(mesh.tetrahedra), "young_modulus_mpa": inputs.young_mpa,
+               "elements": len(mesh.tetrahedra), "element_type": f"Tet{mesh.tetrahedra.shape[1]}",
+               "compute_target": inputs.target, "young_modulus_mpa": inputs.young_mpa,
                "poisson_ratio": inputs.poisson, "applied_force_n": inputs.force_n,
                "support_reaction_n": result.reaction_n.tolist(),
                "max_displacement_mm": result.max_displacement_mm,
@@ -128,21 +231,31 @@ def result_downloads(mesh: Mesh, result: Result, inputs: RunInputs):
 
 
 def select_mesh():
-    source = st.radio("Mesh source", ["Example", "Upload Tet4 JSON"], horizontal=True)
+    order = st.radio("Element", ["Tet4", "Tet10"], horizontal=True, key="element_order")
+    source = st.radio("Mesh source", ["Example", f"Upload {order} JSON"], horizontal=True)
     if source == "Example":
         name = st.selectbox("Example geometry", ["Bracket", "Cantilever"])
-        refinement = st.select_slider("Mesh refinement", list(range(1, MAX_REFINEMENT + 1)), value=2)
-        return make_demo(name, refinement), f"{name}:{refinement}"
+        limit = 2 if order == "Tet10" and name == "Bracket" else MAX_REFINEMENT
+        refinement = st.select_slider("Mesh refinement", list(range(1, limit + 1)),
+                                      value=1 if order == "Tet10" else 2)
+        try:
+            mesh = make_demo(name, refinement)
+            return (promote_mesh(mesh) if order == "Tet10" else mesh), f"{order}:{name}:{refinement}"
+        except ValueError as error:
+            st.error(str(error))
+            return None, ""
 
-    payload = st.file_uploader("Tet4 mesh", type=["json"], help="See the README for the mesh format.",
+    payload = st.file_uploader(f"{order} mesh", type=["json"], help="See the README for the mesh format.",
                                max_upload_size=MAX_UPLOAD_BYTES // (1024 * 1024))
+    nodes, elements = (MAX_TET10_NODES, MAX_TET10_ELEMENTS) if order == "Tet10" else (MAX_NODES, MAX_ELEMENTS)
     st.caption(f"Zero-based mesh IDs. Limits are {MAX_UPLOAD_BYTES // 2**20} MiB, "
-               f"{MAX_NODES:,} nodes and {MAX_ELEMENTS:,} tetrahedra.")
+               f"{nodes:,} nodes and {elements:,} tetrahedra.")
     if payload is None:
         return None, ""
     try:
         raw = payload.getvalue()
-        return load_mesh(raw), sha256(raw).hexdigest()
+        mesh = load_tet10_mesh(raw) if order == "Tet10" else load_mesh(raw)
+        return mesh, f"{order}:{sha256(raw).hexdigest()}"
     except ValueError as error:
         st.error(str(error))
         return None, ""
@@ -169,14 +282,46 @@ def setup():
                                       value=default, step=1.0, format="%.2f")
                   for column, axis, default in zip(st.columns(3), "xyz", (0.0, 0.0, -100.0)))
     st.caption("Force is spread over the loaded surface by triangle area. The fixed surface has zero displacement.")
-    inputs = RunInputs(mesh_id, young, poisson, force)
-    if st.button("Run analysis", type="primary", width="stretch", disabled=mesh is None):
+    target, broker, pc_access = choose_compute()
+    inputs = RunInputs(mesh_id, young, poisson, force, target)
+    pending = st.session_state.get("pending_run")
+    online = False
+    if pc_access and pending is None:
+        try:
+            online = broker.online()
+        except BrokerError:
+            st.warning("The PC compute relay is unavailable.")
+        else:
+            st.caption("Your computer is online." if online else "Start your computer’s worker, then check again.")
+            if not online:
+                st.button("Check worker")
+    note = st.session_state.pop("pc_notice", None)
+    if note:
+        st.warning(note)
+    second_order = mesh is not None and mesh.tetrahedra.shape[1] == 10
+    website_limit = second_order and len(mesh.tetrahedra) > 500
+    if target == "Website" and website_limit:
+        st.info("The website runs up to 500 Tet10 elements. Select a coarser mesh or use your computer.")
+    may_run = ((target == "Website" and not website_limit)
+               or (pc_access and online and pending is None))
+    if st.button("Run analysis", type="primary", width="stretch", disabled=mesh is None or not may_run):
         st.session_state.pop("accepted_run", None)
         try:
-            with st.spinner("Solving linear equilibrium…"):
-                st.session_state["accepted_run"] = (inputs, solve(mesh, young, poisson, force))
+            if target == "Website":
+                with st.spinner("Solving linear equilibrium…"):
+                    engine = solve_tet10 if second_order else solve
+                    st.session_state["accepted_run"] = (inputs, engine(mesh, young, poisson, force))
+            else:
+                job = make_job(mesh, young, poisson, force)
+                fingerprint = job_fingerprint(job)
+                pending = PendingRun(broker.submit(job), inputs, fingerprint)
+                st.session_state["pending_run"] = pending
         except (ValueError, RuntimeError) as error:
             st.error(str(error))
+    if pending and pc_access:
+        track_pc_run(broker, pending, inputs, mesh)
+    elif pending:
+        st.caption("Switch to your computer to see the pending job.")
     return mesh, inputs
 
 
@@ -189,7 +334,7 @@ def main():
         '.pyfea-title h1{font-size:2rem;line-height:1.2;padding:0;margin:0 0 .4rem}'
         '.pyfea-title p{font-size:1rem;color:#c9dae9;margin:0}.pyfea-title span{'
         'font-size:.875rem;color:#7ee0d4;display:block;margin-bottom:.45rem}</style>'
-        '<header class="pyfea-title"><span>LINEAR STATICS · TET4</span>'
+        '<header class="pyfea-title"><span>LINEAR STATICS · TET4 / TET10</span>'
         '<h1>PyFEA Workbench</h1><p>Explore how a supported part responds to a steady load.</p></header>',
         unsafe_allow_html=True,
     )
@@ -205,7 +350,7 @@ def main():
 
     with view:
         if mesh is None:
-            st.info("Upload a Tet4 mesh or select an example to open the model viewer.")
+            st.info("Upload a tetrahedral mesh or select an example to open the model viewer.")
         else:
             st.subheader("Model viewer")
             st.text(f"{mesh.name}  ·  {len(mesh.nodes):,} nodes  ·  {len(mesh.tetrahedra):,} tetrahedra")
@@ -223,7 +368,11 @@ def main():
             if field == "Setup":
                 st.caption("Teal marks the fixed surface. Amber marks the loaded surface.")
             elif field == "von Mises stress":
-                st.caption("Color shows element stress on exterior faces. The peak metric includes interior elements.")
+                if mesh.tetrahedra.shape[1] == 10:
+                    st.caption("Each colored face shows the highest corner von Mises stress of its element. "
+                               "The peak metric includes interior elements.")
+                else:
+                    st.caption("Color shows element stress on exterior faces. The peak metric includes interior elements.")
     if mesh is not None and result is not None:
         st.subheader("Results")
         a, b, c = st.columns(3)

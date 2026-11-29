@@ -1,9 +1,15 @@
 """Exercise the Streamlit analysis workflow without a browser server."""
 
 from pathlib import Path
+import os
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
+
+from compute_broker import SqliteBroker
+from compute_protocol import solve_job
 
 
 APP = Path(__file__).resolve().parents[1] / "streamlit_app.py"
@@ -42,6 +48,49 @@ class StreamlitInterfaceTests(unittest.TestCase):
         self.assertFalse(page.exception)
         self.assertTrue(page.button[0].disabled)
         self.assertEqual(len(page.get("file_uploader")), 1)
+
+    def test_tet10_example_runs_on_website(self):
+        page = AppTest.from_file(str(APP), default_timeout=30).run()
+        page.radio(key="element_order").set_value("Tet10").run()
+        self.assertFalse(page.exception)
+        self.assertFalse(page.button[0].disabled)
+        page.button[0].click().run()
+        self.assertFalse(page.exception)
+        self.assertEqual(page.metric[2].value, "100 N")
+
+    def test_local_queue_delivers_verified_results_to_the_viewer(self):
+        with TemporaryDirectory() as folder:
+            database = Path(folder) / "queue.sqlite3"
+            broker = SqliteBroker(database)
+            broker.heartbeat()
+            with patch.dict(os.environ, {"PYFEI_COMPUTE_DB": str(database)}):
+                page = AppTest.from_file(str(APP), default_timeout=30).run()
+                self.assertFalse(page.exception)
+                self.assertEqual(page.radio(key="compute_target").value, "Your computer")
+                run = next(button for button in page.button if button.label == "Run analysis")
+                run.click().run()
+                self.assertFalse(page.exception)
+                self.assertEqual(len(page.metric), 0)
+                claimed = broker.claim()
+                self.assertIsNotNone(claimed)
+                self.assertTrue(broker.complete(claimed["id"], claimed["token"], result=solve_job(claimed["job"])))
+                page.run()
+                self.assertFalse(page.exception)
+                self.assertEqual(page.metric[2].value, "100 N")
+
+    def test_remote_pc_compute_stays_locked_without_the_access_code(self):
+        config = {"PYFEI_COMPUTE_URL": "https://exampleproject.supabase.co",
+                  "PYFEI_COMPUTE_KEY": "unused-test-key",
+                  "PYFEI_COMPUTE_ACCESS_CODE": "private-test-access-12345"}
+        with patch.dict(os.environ, config):
+            page = AppTest.from_file(str(APP), default_timeout=30).run()
+            page.radio(key="compute_target").set_value("Your computer").run()
+            self.assertFalse(page.exception)
+            self.assertTrue(next(button for button in page.button if button.label == "Run analysis").disabled)
+            page.text_input(key="compute_passphrase").set_value("wrong")
+            next(button for button in page.button if button.label == "Unlock PC compute").click().run()
+            self.assertFalse(page.exception)
+            self.assertTrue(next(button for button in page.button if button.label == "Run analysis").disabled)
 
 
 if __name__ == "__main__":
