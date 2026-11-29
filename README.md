@@ -1,4 +1,4 @@
-# PyFEI
+# PyFEI (Beta)
 
 Finite-element analysis tools for the browser and the desktop. Choose the workbench that fits your model.
 
