@@ -1,5 +1,7 @@
 # Run PyFEI on your computer
 
+This guide is for running solves from the PyFEI Browser Workbench on your own computer. For browser-only setup and modeling, see the [Browser README](../streamlit/README.md). For the separate desktop application, see the [Studio README](../studio/README.md).
+
 ## Start the browser app and worker locally
 
 From the repository root with Python 3.13:

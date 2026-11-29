@@ -1,9 +1,11 @@
-# PyFEI Desktop
+# PyFEI Tk Example Workbench
 
-PyFEI Desktop runs a local Tk window with the same small-strain linear-elastic
+The lightweight Tk example runs a local window with the same small-strain linear-elastic
 Tet4 solver as the Streamlit workspace. Choose a built-in bracket or cantilever,
 or open a Tet4 mesh JSON with fixed and loaded faces already identified. The
 workspace shows displacement, von Mises stress, and total support reactions.
+
+For the full desktop application and single-file release, see the [PyFEA Studio 7.60 README](../studio/README.md).
 
 From the repository root, with Python and Tkinter installed:
 
@@ -25,7 +27,7 @@ mesh, displacement magnitude, and von Mises stress in the viewer. The deformed
 view shows its visual scale beneath the model. The field CSV uses zero-based
 node and element indices and identifies each row's association and units.
 
-The mesh JSON format is documented in the [Streamlit workspace README](../streamlit/README.md).
+The mesh JSON format is documented in the [browser modeling guide](../streamlit/WORKFLOW.md#use-a-mesh-json).
 This desktop targets static displacement and stress exploration on a single
 connected, homogeneous Tet4 mesh. Geometry must be meshed before import.
 

@@ -1,77 +1,19 @@
 # PyFEI
 
-PyFEI is a finite-element workbench for exploring how parts deform under load. Start with a built-in bracket in the browser, mesh your own STL or STEP, or download the full **PyFEA Studio 7.60** desktop application for a broader set of analyses and controls.
+Finite-element analysis tools for the browser and the desktop. Choose the workbench that fits your model.
 
-**[Download PyFEA Studio 7.60](https://github.com/TekniklyStudios/PyFEI/releases/download/pyfea-studio-7.60/PyFEA_Studio_7_60_Documented.py)** · [Release notes and source](https://github.com/TekniklyStudios/PyFEI/releases/tag/pyfea-studio-7.60) · [Browser setup](#run-the-browser-workbench)
+## PyFEI Browser Workbench
 
-![PyFEI browser results with a 3D stress contour, load playback controls and support reaction metrics](docs/images/browser-results.webp)
+Use the Streamlit website for small linear-static analyses. Import an STL or STEP solid, set up a Tet4 or Tet10 model, and inspect animated displacement, stress, and strain contours. Seven editable examples let you compare a solve with an analytical equation.
 
-## Choose a workbench
+**[Browser README](streamlit/README.md)** · [Modeling guide](streamlit/WORKFLOW.md) · [Run solves on your computer](compute/README.md)
 
-| Workbench | Use it for | What to open |
-| --- | --- | --- |
-| **PyFEA Studio 7.60** | The full desktop suite, including CAD and mesh preparation, Standard and Advanced controls in one viewer, and supported static, dynamic, modal, buckling, and steady heat workflows | [Single-file Python download](https://github.com/TekniklyStudios/PyFEI/releases/tag/pyfea-studio-7.60) |
-| **PyFEI Browser** | Linear static Tet4 or straight-sided Tet10 analysis, CAD meshing, surface and triangle assignments, temperature and pressure boundaries, cross-section contours, and seven analytical presets | [`streamlit/streamlit_app.py`](streamlit/streamlit_app.py) |
-| **PyFEI Desktop** | A lightweight Tk workbench for built-in examples or a prepared Tet4 mesh | [`desktop/PyFEI_Desktop.pyz`](desktop/PyFEI_Desktop.pyz) |
+## PyFEA Studio 7.60
 
-## Run PyFEA Studio 7.60
+Use the full desktop application for broader CAD and mesh workflows and supported static, dynamic, frequency, buckling, and steady-heat analyses. The single-file Python launcher opens one viewer with Standard and Advanced controls.
 
-Download `PyFEA_Studio_7_60_Documented.py` from the release. Open a terminal in the download folder and run it with Python 3.10 or newer. The launcher contains the application and extracts it on first use. Python and compatible runtime libraries are required. The launcher can set up its private dependency environment when needed.
+**[Studio README](studio/README.md)** · [Download the single-file launcher](https://github.com/TekniklyStudios/PyFEI/releases/download/pyfea-studio-7.60/PyFEA_Studio_7_60_Documented.py) · [Release notes and source](https://github.com/TekniklyStudios/PyFEI/releases/tag/pyfea-studio-7.60)
 
-```sh
-python PyFEA_Studio_7_60_Documented.py
-```
+## Project links
 
-Run `python PyFEA_Studio_7_60_Documented.py --version` to check the version or use `python PyFEA_Studio_7_60_Documented.py --extract studio-source` to extract the embedded source. The [release notes](https://github.com/TekniklyStudios/PyFEI/releases/tag/pyfea-studio-7.60) include the checksums and the complete source archive.
-
-## Run the browser workbench
-
-From a checkout of this repository, use Python 3.13 for the documented setup.
-
-```sh
-python -m pip install -r streamlit/requirements.txt
-python -m streamlit run streamlit/streamlit_app.py
-```
-
-Open [the local browser workbench](http://127.0.0.1:8501/). The built-in bracket and cantilever are ready to run. Install [Gmsh](https://gmsh.info/) to generate meshes from CAD. The [browser guide](streamlit/README.md) has CAD setup, supported mesh formats, and Streamlit Community Cloud instructions. If you deploy on Community Cloud, use `streamlit/streamlit_app.py` as the main file.
-
-### From CAD to results
-
-1. Choose **Upload CAD** and select a watertight STL or a STEP containing one closed solid. Set the source units for STL and choose an element size.
-2. Click **Generate mesh**. Locate a boundary in the viewer and assign fixed and loaded surfaces or individual exterior triangles.
-3. Choose a material and add a force or open **Environment** to apply gravity, assign pressure to selected faces, or prescribe temperatures. Temperature can be uniform or specified on separate boundaries for steady conduction.
-4. Click **Run analysis**. Select a displacement, stress, or strain contour in **View field**. Use **Cross-section** to inspect the interior and **Display units** to change the viewer readouts. Play or scrub the 21 snapshots and download the results.
-
-![PyFEI Environment panel showing pressure and a temperature change from 20 °C to 80 °C](docs/images/browser-environment.webp)
-
-The browser analyzes a single connected solid with small-strain, linear-elastic material behavior. Choose **Validation presets** to solve one of seven examples and compare the result with its analytical equation. The [browser guide](streamlit/README.md) explains the presets, temperature assumptions, and mesh limits.
-
-### Run solves on your own computer
-
-```sh
-python compute/local_host.py
-```
-
-Open [the local workbench](http://127.0.0.1:8501/) and select **Your computer**. The worker runs the solve in the background, and the results appear in the same viewer. The [compute setup guide](compute/README.md) also covers connecting an existing Streamlit Community Cloud app through a private relay.
-
-## Repository guide
-
-| Path | Contents |
-| --- | --- |
-| [`streamlit/`](streamlit/) | Browser workbench, CAD meshing, shared Tet4 and Tet10 solvers, compute worker, and tests |
-| [`compute/`](compute/) | Local launcher and optional private relay setup |
-| [`desktop/`](desktop/) | Lightweight Tk app, its single-file `.pyz`, and build instructions |
-| [`docs/images/`](docs/images/) | Screenshots captured from the workbench with included example models |
-
-Run the browser and solver tests after installing the Streamlit requirements. Install Gmsh to include the CAD meshing tests.
-
-```sh
-cd streamlit
-python -m unittest discover -s tests -v
-```
-
-For a reproducible bug report, include which workbench you opened, your Python version and operating system, the element type, and the shortest steps that reproduce the issue. The built-in examples are useful for sharing a case without uploading a private model. [Open an issue](https://github.com/TekniklyStudios/PyFEI/issues)
-
-## Licensing
-
-This repository and the PyFEA Studio 7.60 public build use the **GNU General Public License, version 2 only**. Optional external tools such as Gmsh are distributed under their respective licenses. [GPLv2 license](LICENSE) · [Copyright and attribution](NOTICE)
+[Contributing and reporting issues](CONTRIBUTING.md) · [Lightweight Tk example](desktop/README.md) · [GPLv2 license](LICENSE) · [Attribution](NOTICE)
