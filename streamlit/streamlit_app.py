@@ -14,19 +14,21 @@ import streamlit as st
 
 from cad_view import EMPTY_SELECTION, CadPreview, MeshSelection, cad_selection
 from compute_broker import BrokerError, SqliteBroker, SupabaseBroker
-from compute_protocol import job_fingerprint, make_job, parse_result
+from compute_protocol import environment_payload, job_fingerprint, make_job, parse_result
 from pyfea_solver import (
-    MAX_ELEMENTS, MAX_NODES, MAX_REFINEMENT, MAX_UPLOAD_BYTES,
-    STRESS_COMPONENTS, Mesh, Result, load_mesh, make_demo, solve,
+    MAX_DENSITY_KG_M3, MAX_ELEMENTS, MAX_GRAVITY_M_S2, MAX_NODES, MAX_PRESSURE_KPA,
+    MAX_REFINEMENT, MAX_UPLOAD_BYTES, STRESS_COMPONENTS, Environment, Mesh, Result,
+    load_mesh, make_demo, solve,
 )
+from result_playback import playback_html
 from tet10 import MAX_TET10_ELEMENTS, MAX_TET10_NODES, load_tet10_mesh, promote_mesh, solve_tet10
 
 
 MATERIALS = {
-    "Aluminum · illustrative": (69_000.0, 0.33),
-    "Steel · illustrative": (200_000.0, 0.30),
-    "PLA · illustrative, isotropic": (3_000.0, 0.35),
-    "Custom": (69_000.0, 0.33),
+    "Aluminum · illustrative": (69_000.0, 0.33, 2700.0),
+    "Steel · illustrative": (200_000.0, 0.30, 7850.0),
+    "PLA · illustrative, isotropic": (3_000.0, 0.35, 1240.0),
+    "Custom": (69_000.0, 0.33, 2700.0),
 }
 SUPPORT_COLOR = "#49cfc7"
 LOAD_COLOR = "#ffb866"
@@ -40,6 +42,7 @@ class RunInputs(NamedTuple):
     poisson: float
     force_n: tuple[float, float, float]
     target: str
+    environment: Environment
 
 
 class PendingRun(NamedTuple):
@@ -146,9 +149,12 @@ def section_mesh(points, faces, **options):
     )
 
 
-def mesh_lines(points, faces):
+def mesh_edges(faces):
     edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
-    edges = np.unique(np.sort(edges, axis=1), axis=0)
+    return np.unique(np.sort(edges, axis=1), axis=0)
+
+
+def mesh_lines(points, edges):
     segments = np.full((len(edges), 3, 3), np.nan)
     segments[:, :2, :] = points[edges]
     return segments.reshape(-1, 3)
@@ -160,7 +166,7 @@ def _selected_triangles(faces, selected):
 
 
 def viewport(mesh: Mesh | CadPreview, result: Result | None, field: str, scale: float,
-             show_edges: bool, mesh_id: str) -> go.Figure:
+             show_edges: bool, mesh_id: str, *, edge_nodes=None) -> go.Figure:
     """Plot exterior triangles and map stress from their owning tetrahedra."""
     points = mesh.nodes if result is None else mesh.nodes + scale * result.displacement_mm
     faces = mesh.boundary_faces
@@ -194,7 +200,8 @@ def viewport(mesh: Mesh | CadPreview, result: Result | None, field: str, scale: 
     else:
         fig = go.Figure(section_mesh(points, faces, name="Exterior", **options))
     if show_edges:
-        lines = mesh_lines(points, faces)
+        edges = mesh_edges(faces) if edge_nodes is None else edge_nodes
+        lines = mesh_lines(points, edges)
         fig.add_trace(go.Scatter3d(x=lines[:, 0], y=lines[:, 1], z=lines[:, 2],
                                    mode="lines", line={"color": "#a9becd", "width": 1},
                                    hoverinfo="skip", showlegend=False))
@@ -232,6 +239,7 @@ def result_downloads(mesh: Mesh, result: Result, inputs: RunInputs):
                "elements": len(mesh.tetrahedra), "element_type": f"Tet{mesh.tetrahedra.shape[1]}",
                "compute_target": inputs.target, "young_modulus_mpa": inputs.young_mpa,
                "poisson_ratio": inputs.poisson, "applied_force_n": inputs.force_n,
+               "environment": environment_payload(inputs.environment),
                "support_reaction_n": result.reaction_n.tolist(),
                "max_displacement_mm": result.max_displacement_mm,
                "max_von_mises_mpa": result.max_von_mises_mpa,
@@ -279,13 +287,41 @@ def select_mesh():
         return EMPTY_SELECTION
 
 
+def environment_controls(material: str, reference_density: float) -> Environment:
+    with st.expander("Environment"):
+        mode = st.selectbox("Gravity", ["Off", "Earth (−Z)", "Custom"], key="gravity_mode")
+        gravity = (0.0, 0.0, 0.0)
+        density = 0.0
+        if mode == "Earth (−Z)":
+            gravity = (0.0, 0.0, -9.80665)
+        elif mode == "Custom":
+            gravity = tuple(column.number_input(
+                f"Gravity {axis} (m/s²)", min_value=-MAX_GRAVITY_M_S2, max_value=MAX_GRAVITY_M_S2,
+                value=default, step=0.1, format="%.5f", key=f"gravity_{axis.lower()}",
+            ) for column, axis, default in zip(st.columns(3), "XYZ", (0.0, 0.0, -9.80665)))
+        if mode != "Off":
+            density = st.number_input(
+                "Material density (kg/m³)", min_value=0.01, max_value=MAX_DENSITY_KG_M3,
+                value=reference_density, step=10.0, format="%.2f", key=f"environment_density_{material}",
+                help="Gravity acts on the entire solid. The density starts at the selected material’s illustrative value.",
+            )
+        pressure = st.number_input(
+            "Pressure difference (kPa)", min_value=-MAX_PRESSURE_KPA, max_value=MAX_PRESSURE_KPA,
+            value=0.0, step=1.0, format="%.3f", key="environment_pressure_kpa",
+            help="Acts normal to the loaded surfaces. Positive pushes inward. Negative pulls outward. Zero turns it off.",
+        )
+        st.caption("Gravity and pressure add to the applied force. Set the force components to zero for an environment-only run.")
+    return Environment(density_kg_m3=density if any(gravity) else 0.0,
+                       gravity_m_s2=gravity, pressure_kpa=pressure)
+
+
 def setup():
     st.subheader("Analysis setup")
     selection = select_mesh()
     mesh = selection.model
     st.markdown("**Material**")
     material = st.selectbox("Material preset", list(MATERIALS))
-    reference_e, reference_nu = MATERIALS[material]
+    reference_e, reference_nu, reference_density = MATERIALS[material]
     a, b = st.columns(2)
     if material == "Custom":
         young = a.number_input("Young’s modulus (MPa)", min_value=0.01, max_value=1.0e7,
@@ -301,8 +337,9 @@ def setup():
                                       value=default, step=1.0, format="%.2f")
                   for column, axis, default in zip(st.columns(3), "xyz", (0.0, 0.0, -100.0)))
     st.caption("Force is spread over the loaded surface by triangle area. The fixed surface has zero displacement.")
+    environment = environment_controls(material, reference_density)
     target, broker, pc_access = choose_compute()
-    inputs = RunInputs(selection.job_id, young, poisson, force, target)
+    inputs = RunInputs(selection.job_id, young, poisson, force, target, environment)
     pending = st.session_state.get("pending_run")
     online = False
     if pc_access and pending is None:
@@ -329,9 +366,10 @@ def setup():
             if target == "Website":
                 with st.spinner("Solving linear equilibrium…"):
                     engine = solve_tet10 if second_order else solve
-                    st.session_state["accepted_run"] = (inputs, engine(mesh, young, poisson, force))
+                    result = engine(mesh, young, poisson, force, environment=environment)
+                    st.session_state["accepted_run"] = (inputs, result)
             else:
-                job = make_job(mesh, young, poisson, force)
+                job = make_job(mesh, young, poisson, force, environment=environment)
                 fingerprint = job_fingerprint(job)
                 pending = PendingRun(broker.submit(job), inputs, fingerprint)
                 st.session_state["pending_run"] = pending
@@ -367,6 +405,8 @@ def main():
         st.session_state.pop("accepted_run", None)
         accepted = None
     result = accepted[1] if accepted is not None else None
+    if result is None:
+        st.session_state.pop("playback_result", None)
 
     with view:
         if selection.display is None:
@@ -387,8 +427,18 @@ def main():
                                   float(np.round(recommended, 1)), help="Scales the shape in the viewer only.")
             model_to_draw = selection.display if field == "Setup" else mesh
             plotted_result = None if field == "Setup" else result
-            st.plotly_chart(viewport(model_to_draw, plotted_result, field, scale, show_edges, selection.view_id),
-                            width="stretch", theme=None, config={"displaylogo": False})
+            if plotted_result is None:
+                st.plotly_chart(viewport(model_to_draw, None, field, scale, show_edges, selection.view_id),
+                                width="stretch", theme=None, config={"displaylogo": False})
+            else:
+                edges = mesh_edges(mesh.boundary_faces) if show_edges else np.empty((0, 2), dtype=int)
+                figure = viewport(mesh, result, field, scale, show_edges, selection.view_id, edge_nodes=edges)
+                autoplay = st.session_state.get("playback_result") is not result
+                html = playback_html(figure, mesh.nodes, scale * result.displacement_mm, edges, autoplay=autoplay)
+                st.iframe(html, height=555, alt="3D analysis result playback")
+                st.session_state["playback_result"] = result
+                st.caption("Playback shows 21 snapshots from zero to full applied load. "
+                           "The analysis is linear and static.")
             if field == "Setup":
                 st.caption("Teal marks fixed surfaces. Amber marks loaded surfaces. Blue locates a CAD surface.")
             elif field == "von Mises stress":

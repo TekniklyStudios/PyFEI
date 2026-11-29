@@ -1,6 +1,6 @@
 # PyFEA Workbench for Streamlit
 
-Run a linear static analysis in your browser. Upload an STL or STEP solid, choose a meshed bracket or cantilever, or open a tetrahedral mesh JSON. Set a uniform isotropic material and a three-component force, then inspect displacement, von Mises stress and support reactions in an interactive 3D viewer. Download the results as CSV and JSON.
+Run a linear static analysis in your browser. Upload an STL or STEP solid, choose a meshed bracket or cantilever, or open a tetrahedral mesh JSON. Set the material, force and optional environment loads, then inspect displacement, von Mises stress and support reactions in an interactive 3D viewer. Download the results as CSV and JSON.
 
 ## Run locally
 
@@ -45,6 +45,14 @@ Save the example below as `tetra.json` and choose **Upload Tet4 JSON**. The mesh
 For Tet10, use ten IDs per element. Put the four corner IDs first, followed by the six midside IDs for edges `01`, `12`, `20`, `03`, `13`, `23`, where the digits are positions in the corner list. The midside nodes must be straight-edge midpoints. Include the midside IDs of fixed and loaded faces in their corresponding node sets. The viewer uses a triangulated exterior, and the solver uses quadratic displacements. The Tet10 stress export includes the stress tensor at the highest von Mises corner of each element. The equivalent stress shown is the corresponding corner value.
 
 The workbench uses small-strain linear elasticity in mm, N and MPa and applies a constant traction with the entered total force across the selected exterior faces. Tet4 stress is constant within each element. Material presets are illustrative. The website allows up to 500 Tet10 elements. The PC worker accepts up to 2,000 Tet10 elements and 5,000 nodes, subject to the job size and solve time limits.
+
+## Environment loads and playback
+
+Expand **Environment** in **Analysis setup** to change gravity and pressure. **Earth (−Z)** uses 9.80665 m/s² along the global negative Z axis. **Custom** lets you enter an XYZ acceleration vector. Density controls the solid's weight and starts at the material preset's illustrative value. Change it to match the actual material.
+
+**Pressure difference (kPa)** acts perpendicular to each selected loaded face. Positive pressure pushes inward and negative pressure pulls outward. Gravity and pressure add to the XYZ force. Set all three force components to zero for an environment-only run. The **Run JSON** download records the environment used for the solve.
+
+The result viewer plays the prepared frames from zero to full load. Use the player controls to pause, replay, or inspect a frame. The frame percentage scales the combined linear static response and the result metrics and downloads report full load.
 
 ## Tests
 

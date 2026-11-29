@@ -15,9 +15,11 @@ from scipy import sparse
 from scipy.sparse.linalg import MatrixRankWarning, spsolve
 
 from pyfea_solver import (
+    Environment,
     MAX_UPLOAD_BYTES,
     Mesh,
     Result,
+    _add_environment_loads,
     _array,
     _boundary,
     _elasticity,
@@ -223,12 +225,15 @@ def _von_mises(stress: np.ndarray) -> np.ndarray:
                    + 3 * (txy**2 + tyz**2 + txz**2))
 
 
-def solve_tet10(mesh: Mesh, young_mpa: float, poisson: float, force_n) -> Result:
+def solve_tet10(mesh: Mesh, young_mpa: float, poisson: float, force_n, *,
+                environment: Environment = Environment()) -> Result:
     """Solve a validated straight Tet10 mesh and recover each element's peak stress.
 
     Reported element stress is the tensor at the corner of maximum equivalent
     stress. Von Mises stress is convex in the affine element stress field, so
     its element maximum occurs at a vertex. Displacement maxima are nodal.
+    Pressure acts normal to the selected load faces, inward when positive.
+    Gravity acts throughout the solid using the supplied uniform mass density.
     """
     if mesh.tetrahedra.ndim != 2 or mesh.tetrahedra.shape[1] != 10:
         raise ValueError("Tet10 analysis requires a validated ten-node mesh.")
@@ -262,6 +267,7 @@ def solve_tet10(mesh: Mesh, young_mpa: float, poisson: float, force_n) -> Result
     free = np.ones(count, dtype=bool)
     free[(3 * mesh.fixed_nodes[:, None] + np.arange(3)).ravel()] = False
     loads = _surface_force(mesh, total)
+    resultant, tolerance = _add_environment_loads(mesh, volume, loads, total, environment)
     displacement = np.zeros(count)
     try:
         with warnings.catch_warnings():
@@ -274,8 +280,7 @@ def solve_tet10(mesh: Mesh, young_mpa: float, poisson: float, force_n) -> Result
     error = matrix @ displacement - loads
     residual = float(np.max(np.abs(error[free])))
     reactions = error.reshape(-1, 3)[mesh.fixed_nodes].sum(axis=0)
-    tolerance = 1e-6 * max(1.0, float(np.max(np.abs(total))))
-    if residual > tolerance or np.max(np.abs(reactions + total)) > tolerance:
+    if residual > tolerance or np.max(np.abs(reactions + resultant)) > tolerance:
         raise ValueError("The solution failed the force balance check. Review mesh quality and supports.")
 
     local_displacement = displacement[degrees, None]

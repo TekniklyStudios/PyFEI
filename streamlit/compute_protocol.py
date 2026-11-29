@@ -4,7 +4,10 @@ from hashlib import sha256
 import json
 import numpy as np
 
-from pyfea_solver import Mesh, Result, load_mesh, solve
+from pyfea_solver import (
+    MAX_DENSITY_KG_M3, MAX_GRAVITY_M_S2, MAX_PRESSURE_KPA,
+    Environment, Mesh, Result, load_mesh, solve,
+)
 from tet10 import load_tet10_mesh, solve_tet10
 
 
@@ -29,10 +32,21 @@ def mesh_payload(mesh: Mesh):
             "load_nodes": mesh.load_nodes.tolist()}
 
 
-def make_job(mesh: Mesh, young_mpa: float, poisson: float, force_n):
-    return {"version": COMPUTE_PROTOCOL_VERSION, "order": 1 if mesh.tetrahedra.shape[1] == 4 else 2,
-            "mesh": mesh_payload(mesh), "young_mpa": young_mpa, "poisson": poisson,
-            "force_n": list(force_n)}
+def environment_payload(environment: Environment):
+    """Use the same explicit SI inputs in queued jobs and run summaries."""
+    return {"density_kg_m3": environment.density_kg_m3,
+            "gravity_m_s2": list(environment.gravity_m_s2),
+            "pressure_kpa": environment.pressure_kpa}
+
+
+def make_job(mesh: Mesh, young_mpa: float, poisson: float, force_n, *,
+             environment: Environment = Environment()):
+    job = {"version": COMPUTE_PROTOCOL_VERSION, "order": 1 if mesh.tetrahedra.shape[1] == 4 else 2,
+           "mesh": mesh_payload(mesh), "young_mpa": young_mpa, "poisson": poisson,
+           "force_n": list(force_n)}
+    if environment != Environment():
+        job["environment"] = environment_payload(environment)
+    return job
 
 
 def job_fingerprint(job):
@@ -45,10 +59,23 @@ def finite_number(value, minimum, maximum):
     return float(value)
 
 
+def _parse_environment(payload):
+    if not isinstance(payload, dict) or set(payload) != {"density_kg_m3", "gravity_m_s2", "pressure_kpa"}:
+        raise ValueError("Compute job requires density, XYZ gravity and pressure for its environment.")
+    gravity = payload["gravity_m_s2"]
+    if not isinstance(gravity, list) or len(gravity) != 3:
+        raise ValueError("Compute job requires three gravity components.")
+    return Environment(
+        density_kg_m3=finite_number(payload["density_kg_m3"], 0.0, MAX_DENSITY_KG_M3),
+        gravity_m_s2=tuple(finite_number(value, -MAX_GRAVITY_M_S2, MAX_GRAVITY_M_S2) for value in gravity),
+        pressure_kpa=finite_number(payload["pressure_kpa"], -MAX_PRESSURE_KPA, MAX_PRESSURE_KPA),
+    )
+
+
 def solve_job(job):
     """Run the requested linear-static Tet4 or Tet10 operation on numeric data."""
     keys = {"version", "order", "mesh", "young_mpa", "poisson", "force_n"}
-    if not isinstance(job, dict) or set(job) != keys:
+    if not isinstance(job, dict) or set(job) not in (keys, keys | {"environment"}):
         raise ValueError("Unsupported compute job format.")
     if type(job["version"]) is not int or job["version"] != COMPUTE_PROTOCOL_VERSION:
         raise ValueError("This job requires a different compute worker version.")
@@ -62,11 +89,12 @@ def solve_job(job):
     if not isinstance(force, list) or len(force) != 3:
         raise ValueError("Compute job requires a three-component force vector.")
     force = [finite_number(value, -1.0e6, 1.0e6) for value in force]
+    environment = _parse_environment(job["environment"]) if "environment" in job else Environment()
     raw = json_bytes(job["mesh"], MAX_JOB_BYTES)
     if order == 1:
-        result = solve(load_mesh(raw), young, poisson, force)
+        result = solve(load_mesh(raw), young, poisson, force, environment=environment)
     else:
-        result = solve_tet10(load_tet10_mesh(raw), young, poisson, force)
+        result = solve_tet10(load_tet10_mesh(raw), young, poisson, force, environment=environment)
     payload = {"version": COMPUTE_PROTOCOL_VERSION, "job_sha256": fingerprint,
                "displacement_mm": result.displacement_mm.tolist(), "stress_mpa": result.stress_mpa.tolist(),
                "von_mises_mpa": result.von_mises_mpa.tolist(), "reaction_n": result.reaction_n.tolist(),

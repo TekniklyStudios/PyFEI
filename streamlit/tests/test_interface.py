@@ -82,6 +82,27 @@ class StreamlitInterfaceTests(unittest.TestCase):
         self.assertFalse(page.exception)
         self.assertEqual(page.metric[2].value, "100 N")
 
+    def test_environment_updates_the_solve_and_invalidates_a_previous_result(self):
+        page = AppTest.from_file(str(APP), default_timeout=30).run()
+        next(widget for widget in page.selectbox if widget.label == "Example geometry").select("Cantilever")
+        next(widget for widget in page.number_input if widget.label == "Fz (N)").set_value(0.0).run()
+        page.number_input(key="environment_pressure_kpa").set_value(100.0).run()
+        next(button for button in page.button if button.label == "Run analysis").click().run()
+        self.assertFalse(page.exception)
+        self.assertEqual(page.metric[2].value, "28.8 N")
+        self.assertAlmostEqual(page.session_state["accepted_run"][1].reaction_n[0], 28.8)
+
+        page.selectbox(key="gravity_mode").select("Custom").run()
+        self.assertFalse(page.exception)
+        self.assertFalse(page.metric)
+        page.number_input(key="gravity_x").set_value(15.0)
+        page.number_input(key="gravity_z").set_value(0.0).run()
+        next(button for button in page.button if button.label == "Run analysis").click().run()
+        self.assertFalse(page.exception)
+        inputs, result = page.session_state["accepted_run"]
+        self.assertEqual(inputs.environment.gravity_m_s2, (15.0, 0.0, 0.0))
+        self.assertAlmostEqual(result.reaction_n[0], 28.8 - 2700 * 100 * 24 * 12 * 1e-9 * 15)
+
     def test_local_queue_delivers_verified_results_to_the_viewer(self):
         with TemporaryDirectory() as folder:
             database = Path(folder) / "queue.sqlite3"

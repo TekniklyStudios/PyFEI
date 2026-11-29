@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from compute_broker import BrokerUnavailable, SqliteBroker
 from compute_protocol import job_fingerprint, make_job, parse_result
 from compute_worker import _child_env, process_one, run_solver
-from pyfea_solver import make_demo
+from pyfea_solver import Environment, make_demo
 from tet10 import promote_mesh
 
 
@@ -82,6 +82,21 @@ class ComputeWorkerTests(unittest.TestCase):
                     self.assertAlmostEqual(result.reaction_n[2], 100.0, places=6)
                     self.assertGreater(result.max_displacement_mm, 0)
             self.assertFalse(process_one(broker, announce=Mock()))
+
+    def test_environment_survives_the_worker_boundary(self):
+        mesh = promote_mesh(make_demo("Cantilever", 1))
+        environment = Environment(density_kg_m3=2500.0, gravity_m_s2=(0.0, 0.0, -10.0), pressure_kpa=50.0)
+        job = make_job(mesh, 69_000.0, 0.33, [0.0, 0.0, 0.0], environment=environment)
+        baseline = make_job(mesh, 69_000.0, 0.33, [0.0, 0.0, 0.0])
+        self.assertNotIn("environment", baseline)
+        self.assertNotEqual(job_fingerprint(job), job_fingerprint(baseline))
+        result = parse_result(run_solver(job), job_fingerprint(job), mesh)
+        self.assertAlmostEqual(result.reaction_n[0], 50e-3 * 24 * 12)
+        self.assertAlmostEqual(result.reaction_n[2], 2500 * 100 * 24 * 12 * 1e-9 * 10)
+
+        job["environment"]["gravity_m_s2"] = [True, 0.0, 0.0]
+        with self.assertRaisesRegex(ValueError, "supported range"):
+            run_solver(job)
 
 
 if __name__ == "__main__":

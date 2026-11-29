@@ -21,6 +21,9 @@ MAX_UPLOAD_BYTES = 2 * 1024 * 1024
 MAX_NODES = 5_000
 MAX_ELEMENTS = 6_000
 MAX_REFINEMENT = 3
+MAX_DENSITY_KG_M3 = 100_000.0
+MAX_GRAVITY_M_S2 = 1_000.0
+MAX_PRESSURE_KPA = 10_000.0
 STRESS_COMPONENTS = ("xx", "yy", "zz", "xy", "yz", "xz")
 
 # Face vertices point out of a positive-volume tetrahedron.
@@ -39,6 +42,15 @@ class Mesh:
     boundary_cells: np.ndarray
     fixed_faces: np.ndarray
     load_faces: np.ndarray
+
+
+@dataclass(frozen=True)
+class Environment:
+    """Uniform material density and global gravity, plus pressure on loaded faces."""
+
+    density_kg_m3: float = 0.0
+    gravity_m_s2: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    pressure_kpa: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -279,13 +291,69 @@ def _surface_force(mesh: Mesh, total: np.ndarray) -> np.ndarray:
     return ((nodal_area / area.sum())[:, None] * total).ravel()
 
 
-def solve(mesh: Mesh, young_mpa: float, poisson: float, force_n) -> Result:
+def _add_environment_loads(
+    mesh: Mesh, volumes: np.ndarray, loads: np.ndarray, total: np.ndarray, environment: Environment
+) -> tuple[np.ndarray, float]:
+    """Assemble consistent loads and return their resultant and balance tolerance."""
+    if not isinstance(environment, Environment):
+        raise ValueError("Environmental loads require an Environment setting.")
+    try:
+        density = float(environment.density_kg_m3)
+        gravity = np.asarray(environment.gravity_m_s2, dtype=np.float64)
+        pressure = float(environment.pressure_kpa)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError("Density, the XYZ gravity vector and pressure must be numeric.") from error
+    if not np.isfinite(density) or not 0.0 <= density <= MAX_DENSITY_KG_M3:
+        raise ValueError(f"Density must be between 0 and {MAX_DENSITY_KG_M3:g} kg/m³.")
+    if gravity.shape != (3,) or not np.isfinite(gravity).all() or np.any(np.abs(gravity) > MAX_GRAVITY_M_S2):
+        raise ValueError(f"Supply three finite gravity components within ±{MAX_GRAVITY_M_S2:g} m/s².")
+    if not np.isfinite(pressure) or abs(pressure) > MAX_PRESSURE_KPA:
+        raise ValueError(f"Pressure must be within ±{MAX_PRESSURE_KPA:g} kPa.")
+
+    nodal_loads = loads.reshape(-1, 3)
+    resultant = total.copy()
+    load_scale = float(np.max(np.abs(total)))
+    second_order = mesh.tetrahedra.shape[1] == 10
+    if np.any(gravity):
+        if density == 0.0:
+            raise ValueError("Use a positive material density when gravity is enabled.")
+        # Exact volume averages of the affine tetrahedron's shape functions.
+        weights = np.array([-1 / 20] * 4 + [1 / 5] * 6) if second_order else np.full(4, 1 / 4)
+        force_density = (density * 1e-9) * gravity  # kg/mm³ × m/s² = N/mm³
+        element_loads = volumes[:, None, None] * weights[None, :, None] * force_density
+        np.add.at(nodal_loads, mesh.tetrahedra.ravel(), element_loads.reshape(-1, 3))
+        body_resultant = volumes.sum() * force_density
+        resultant += body_resultant
+        load_scale = max(load_scale, float(np.max(np.abs(body_resultant))))
+    if pressure:
+        if second_order:
+            # Load faces have three corner triangles followed by their center triangle.
+            triangles = mesh.load_faces.reshape(-1, 4, 3)
+            vertices = triangles[:, [0, 1, 2], [0, 1, 2]]
+            # Quadratic vertex functions have zero average on a flat face.
+            load_nodes = triangles[:, 3]
+        else:
+            vertices = load_nodes = mesh.load_faces
+        points = mesh.nodes[vertices]
+        area_normal = 0.5 * np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0])
+        face_loads = -(pressure * 1e-3) * area_normal  # kPa × 1e-3 = N/mm²
+        np.add.at(nodal_loads, load_nodes.ravel(), np.repeat(face_loads / 3, 3, axis=0))
+        resultant += face_loads.sum(axis=0)
+        # Opposed face pressures can cancel in the resultant while producing large local loads.
+        load_scale = max(load_scale, float(np.max(np.abs(face_loads).sum(axis=0))))
+    return resultant, 1e-6 * max(1.0, load_scale)
+
+
+def solve(mesh: Mesh, young_mpa: float, poisson: float, force_n, *,
+          environment: Environment = Environment()) -> Result:
     """Solve static elasticity with fixed translations and area-weighted loading.
 
     The supplied force is the total global XYZ vector applied uniformly over
-    the marked load faces. Stress is one constant tensor per tetrahedron with
-    components xx, yy, zz, xy, yz and xz. The residual is the maximum absolute
-    imbalance among free degrees of freedom.
+    the marked load faces. Signed pressure on those faces is inward when
+    positive. Gravity uses the supplied mass density throughout the solid.
+    Stress is one constant tensor per tetrahedron with components xx, yy, zz,
+    xy, yz and xz. The residual is the maximum absolute imbalance among free
+    degrees of freedom.
     """
     try:
         young_mpa, poisson = float(young_mpa), float(poisson)
@@ -312,6 +380,7 @@ def solve(mesh: Mesh, young_mpa: float, poisson: float, force_n) -> Result:
     free = np.ones(count, dtype=bool)
     free[fixed] = False
     loads = _surface_force(mesh, total)
+    resultant, tolerance = _add_environment_loads(mesh, volume, loads, total, environment)
     displacement = np.zeros(count)
     try:
         with warnings.catch_warnings():
@@ -324,8 +393,7 @@ def solve(mesh: Mesh, young_mpa: float, poisson: float, force_n) -> Result:
     force_error = matrix @ displacement - loads
     residual = float(np.max(np.abs(force_error[free])))
     reactions = force_error.reshape(-1, 3)[mesh.fixed_nodes].sum(axis=0)
-    tolerance = 1e-6 * max(1.0, float(np.max(np.abs(total))))
-    if residual > tolerance or np.max(np.abs(reactions + total)) > tolerance:
+    if residual > tolerance or np.max(np.abs(reactions + resultant)) > tolerance:
         raise ValueError("The solution failed the force balance check. Review mesh quality and supports.")
 
     strain = (b @ displacement[degrees, None]).squeeze(-1)
