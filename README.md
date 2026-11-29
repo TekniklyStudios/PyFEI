@@ -11,7 +11,7 @@ PyFEI is a finite-element workbench for exploring how parts deform under load. S
 | Workbench | Use it for | What to open |
 | --- | --- | --- |
 | **PyFEA Studio 7.60** | The full desktop suite, including CAD and mesh preparation, Standard and Advanced controls in one viewer, and supported static, dynamic, modal, buckling, and steady heat workflows | [Single-file Python download](https://github.com/TekniklyStudios/PyFEI/releases/tag/pyfea-studio-7.60) |
-| **PyFEI Browser** | Linear static Tet4 or straight-sided Tet10 analysis, CAD upload and meshing, force and environment loads, interactive contours, and result playback | [`streamlit/streamlit_app.py`](streamlit/streamlit_app.py) |
+| **PyFEI Browser** | Linear static Tet4 or straight-sided Tet10 analysis, CAD meshing, surface and triangle assignments, temperature and pressure boundaries, cross-section contours, and seven analytical presets | [`streamlit/streamlit_app.py`](streamlit/streamlit_app.py) |
 | **PyFEI Desktop** | A lightweight Tk workbench for built-in examples or a prepared Tet4 mesh | [`desktop/PyFEI_Desktop.pyz`](desktop/PyFEI_Desktop.pyz) |
 
 ## Run PyFEA Studio 7.60
@@ -38,13 +38,13 @@ Open [the local browser workbench](http://127.0.0.1:8501/). The built-in bracket
 ### From CAD to results
 
 1. Choose **Upload CAD** and select a watertight STL or a STEP containing one closed solid. Set the source units for STL and choose an element size.
-2. Click **Generate mesh**. Use **Locate a surface** in the viewer, then mark the **Fixed surfaces** and **Loaded surfaces**.
-3. Choose a material, enter a force, and expand **Environment** to apply gravity, pressure, or a uniform temperature change. Select **Enable temperature change** to enter the stress-free reference temperature, specimen temperature, and linear expansion coefficient.
-4. Click **Run analysis**. Inspect displacement or von Mises stress, play or scrub the 21 snapshots from zero to full load, and download nodal results, element stress, or a run summary. Playback shows the proportional response of the static solution.
+2. Click **Generate mesh**. Locate a boundary in the viewer and assign fixed and loaded surfaces or individual exterior triangles.
+3. Choose a material and add a force or open **Environment** to apply gravity, assign pressure to selected faces, or prescribe temperatures. Temperature can be uniform or specified on separate boundaries for steady conduction.
+4. Click **Run analysis**. Select a displacement, stress, or strain contour in **View field**. Use **Cross-section** to inspect the interior and **Display units** to change the viewer readouts. Play or scrub the 21 snapshots and download the results.
 
 ![PyFEI Environment panel showing pressure and a temperature change from 20 °C to 80 °C](docs/images/browser-environment.webp)
 
-The browser analyzes a single connected solid with small-strain, linear-elastic material behavior. Its temperature control models uniform thermal expansion or contraction. The browser uses that temperature as an input to the structural solve, with no heat-transfer equation to determine it. Start from the [browser guide](streamlit/README.md) for detailed solver and mesh limits.
+The browser analyzes a single connected solid with small-strain, linear-elastic material behavior. Choose **Validation presets** to solve one of seven examples and compare the result with its analytical equation. The [browser guide](streamlit/README.md) explains the presets, temperature assumptions, and mesh limits.
 
 ### Run solves on your own computer
 

@@ -45,25 +45,30 @@ class Mesh:
     boundary_cells: np.ndarray
     fixed_faces: np.ndarray
     load_faces: np.ndarray
+    prescribed_dofs: tuple[tuple[int, int, float], ...] = ()
+    face_selection: tuple[tuple[int, ...], tuple[int, ...]] | None = None
 
 
 @dataclass(frozen=True)
 class Temperature:
-    """Uniform specimen temperature measured from a stress-free reference."""
+    """Uniform or face-prescribed temperature relative to a stress-free reference."""
 
     reference_c: float
     specimen_c: float
     expansion_um_per_m_c: float
+    specimen_faces: tuple[int, ...] | None = None
+    reference_faces: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)
 class Environment:
-    """Gravity, pressure on the load faces, and optional uniform thermal expansion."""
+    """Gravity, normal pressure and optional thermoelastic expansion."""
 
     density_kg_m3: float = 0.0
     gravity_m_s2: tuple[float, float, float] = (0.0, 0.0, 0.0)
     pressure_kpa: float = 0.0
     temperature: Temperature | None = None
+    pressure_faces: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +78,7 @@ class Result:
     stress_mpa: np.ndarray
     reaction_n: np.ndarray
     residual_n: float
+    max_principal_stress_mpa: np.ndarray | None = None
 
     @property
     def max_displacement_mm(self) -> float:
@@ -86,6 +92,80 @@ class Result:
 def _readonly(array: np.ndarray) -> np.ndarray:
     array.setflags(write=False)
     return array
+
+
+def _validated_prescribed_dofs(values, node_count: int) -> tuple[tuple[int, int, float], ...]:
+    """Validate optional [node, axis, displacement_mm] boundary data."""
+    if not isinstance(values, (tuple, list)) or len(values) > 3 * node_count:
+        raise ValueError("Prescribed displacements must be a list of node, axis and displacement rows.")
+    prescribed = {}
+    for row in values:
+        if not isinstance(row, (tuple, list)) or len(row) != 3:
+            raise ValueError("Each prescribed displacement needs a node ID, axis ID and displacement in mm.")
+        node, axis, value = row
+        if type(node) is not int or not 0 <= node < node_count or type(axis) is not int or not 0 <= axis < 3:
+            raise ValueError("Use valid node IDs and axis IDs 0 (X), 1 (Y), or 2 (Z) for prescribed displacements.")
+        if type(value) not in (float, int) or not -1e7 <= value <= 1e7:
+            raise ValueError("Prescribed displacements must be finite and within ±10,000,000 mm.")
+        if (node, axis) in prescribed:
+            raise ValueError("A node and axis may only have one prescribed displacement.")
+        prescribed[node, axis] = float(value)
+    return tuple((node, axis, value) for (node, axis), value in sorted(prescribed.items()))
+
+
+def _mechanical_boundary(mesh: Mesh) -> tuple[np.ndarray, np.ndarray]:
+    """Eliminate only prescribed components and reject unrestrained rigid motion."""
+    count = 3 * len(mesh.nodes)
+    displacement = np.zeros(count)
+    if mesh.prescribed_dofs:
+        rows = _validated_prescribed_dofs(mesh.prescribed_dofs, len(mesh.nodes))
+        nodes, axes, values = zip(*rows)
+        nodes, axes = np.asarray(nodes), np.asarray(axes)
+        fixed = 3 * nodes + axes
+        displacement[fixed] = values
+    else:
+        nodes = np.repeat(mesh.fixed_nodes, 3)
+        axes = np.tile(np.arange(3), len(mesh.fixed_nodes))
+        fixed = 3 * nodes + axes
+
+    if len(fixed) < 6:
+        raise ValueError("The constraints leave rigid-body motion. Restrain all three translations and rotations.")
+    # Components of t + ω × r evaluated at constrained nodes. Normalization
+    # keeps the rank test independent of model size, position and length units.
+    offsets = (mesh.nodes[nodes] - mesh.nodes.mean(axis=0)) / np.ptp(mesh.nodes, axis=0).max()
+    components = np.eye(3)[axes]
+    rigid_modes = np.column_stack((components, np.cross(offsets, components)))
+    if np.linalg.matrix_rank(rigid_modes, tol=1e-9) < 6:
+        raise ValueError("The constraints leave rigid-body motion. Restrain all three translations and rotations.")
+    free = np.ones(count, dtype=bool)
+    free[fixed] = False
+    return free, displacement
+
+
+def _solve_mechanical_balance(matrix, loads, free, displacement, resultant, tolerance):
+    """Solve for unconstrained components and check equilibrium at prescribed components."""
+    has_prescribed_motion = np.any(displacement)
+    if free.any():
+        force = loads[free]
+        if has_prescribed_motion:
+            force = force - (matrix @ displacement)[free]
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", MatrixRankWarning)
+                displacement[free] = spsolve(matrix[free][:, free], force, use_umfpack=False)
+        except (MatrixRankWarning, RuntimeError) as error:
+            raise ValueError("The stiffness system could not be solved. Check the mesh and supports.") from error
+    if not np.isfinite(displacement).all():
+        raise ValueError("The stiffness system produced a nonfinite displacement.")
+    force_error = matrix @ displacement - loads
+    residual = float(np.max(np.abs(force_error[free]), initial=0.0))
+    constrained_reactions = np.where(free, 0.0, force_error).reshape(-1, 3)
+    reactions = constrained_reactions.sum(axis=0)
+    if has_prescribed_motion:
+        tolerance = max(tolerance, 1e-6 * float(np.abs(constrained_reactions).max()))
+    if residual > tolerance or np.max(np.abs(reactions + resultant)) > tolerance:
+        raise ValueError("The solution failed the force balance check. Review mesh quality and supports.")
+    return reactions, residual
 
 
 def _array(values, shape: tuple[int, ...], kind: str, label: str) -> np.ndarray:
@@ -153,7 +233,52 @@ def _selected_faces(
     return selected
 
 
-def _build_mesh(name, nodes, tetrahedra, fixed_nodes, load_nodes) -> Mesh:
+def _face_indices(values, face_count: int, label: str) -> tuple[int, ...]:
+    if not isinstance(values, (list, tuple)) or len(values) > face_count:
+        raise ValueError(f"{label} must contain at most {face_count:,} exterior triangle IDs.")
+    if any(type(value) is not int or not 0 <= value < face_count for value in values):
+        raise ValueError(f"{label} contains a triangle outside the current exterior mesh.")
+    selected = tuple(sorted(values))
+    if len(set(selected)) != len(selected):
+        raise ValueError(f"{label} contains a duplicate exterior triangle ID.")
+    return selected
+
+
+def boundary_face_groups(mesh: Mesh) -> np.ndarray:
+    """Return one oriented group per physical exterior triangle."""
+    return mesh.boundary_faces.reshape(-1, 4 if mesh.tetrahedra.shape[1] == 10 else 1, 3)
+
+
+def _resolve_face_selection(faces, fixed_nodes, load_nodes, node_count, face_selection):
+    if face_selection is None:
+        fixed = _node_set(fixed_nodes, node_count, "Fixed node set")
+        loaded = _node_set(load_nodes, node_count, "Load node set")
+        if np.intersect1d(fixed, loaded).size:
+            raise ValueError("Fixed and load node sets must be disjoint.")
+        return (fixed, loaded, _selected_faces(faces, fixed, node_count, "Fixed node set"),
+                _selected_faces(faces, loaded, node_count, "Load node set"), None)
+
+    fixed_ids = _face_indices(face_selection[0], len(faces), "Fixed surfaces")
+    load_ids = _face_indices(face_selection[1], len(faces), "Force surfaces")
+    fixed_faces, load_faces = faces[list(fixed_ids)], faces[list(load_ids)]
+    fixed, loaded = np.unique(fixed_faces), np.unique(load_faces)
+    for given, derived, label in ((fixed_nodes, fixed, "Fixed"), (load_nodes, loaded, "Load")):
+        if given is not None and not np.array_equal(np.sort(given), derived):
+            raise ValueError(f"{label} node set does not agree with its explicit exterior triangles.")
+    return fixed, loaded, fixed_faces, load_faces, (fixed_ids, load_ids)
+
+
+def _json_face_selection(data):
+    selected = {"fixed_face_ids", "load_face_ids"} & data.keys()
+    if not selected:
+        return None
+    if len(selected) != 2 or any(not isinstance(data[key], list) for key in selected):
+        raise ValueError("Provide both fixed_face_ids and load_face_ids as lists of exterior triangle IDs.")
+    return data["fixed_face_ids"], data["load_face_ids"]
+
+
+def _build_mesh(name, nodes, tetrahedra, fixed_nodes, load_nodes, *, face_selection=None,
+                prescribed_dofs=()) -> Mesh:
     if not isinstance(name, str) or not name.strip() or len(name) > 80:
         raise ValueError("Mesh name must be a nonempty string of up to 80 characters.")
     points = _array(nodes, (0, 3), "iuf", "Nodes")
@@ -187,17 +312,15 @@ def _build_mesh(name, nodes, tetrahedra, fixed_nodes, load_nodes) -> Mesh:
     inverted = relative_det < 0
     cells[inverted] = cells[inverted][:, [0, 2, 1, 3]]
 
-    fixed = _node_set(fixed_nodes, len(points), "Fixed node set")
-    loaded = _node_set(load_nodes, len(points), "Load node set")
-    if np.intersect1d(fixed, loaded).size:
-        raise ValueError("Fixed and load node sets must be disjoint.")
     faces, owners = _boundary(cells)
-    fixed_faces = _selected_faces(faces, fixed, len(points), "Fixed node set")
-    load_faces = _selected_faces(faces, loaded, len(points), "Load node set")
+    fixed, loaded, fixed_faces, load_faces, selection = _resolve_face_selection(
+        faces, fixed_nodes, load_nodes, len(points), face_selection,
+    )
     return Mesh(
         name.strip(), _readonly(points), _readonly(cells), _readonly(fixed),
         _readonly(loaded), _readonly(faces), _readonly(owners),
-        _readonly(fixed_faces), _readonly(load_faces)
+        _readonly(fixed_faces), _readonly(load_faces), face_selection=selection,
+        prescribed_dofs=_validated_prescribed_dofs(prescribed_dofs, len(points)),
     )
 
 
@@ -212,7 +335,7 @@ def load_mesh(payload: bytes) -> Mesh:
     required = {"nodes", "tetrahedra", "fixed_nodes", "load_nodes"}
     if not isinstance(data, dict) or not required <= data.keys():
         raise ValueError("Mesh JSON needs nodes, tetrahedra, fixed_nodes and load_nodes.")
-    if set(data) - required - {"name", "units"}:
+    if set(data) - required - {"name", "units", "fixed_face_ids", "load_face_ids", "prescribed_dofs"}:
         raise ValueError("Mesh JSON contains unsupported fields.")
     if data.get("units", "mm") != "mm":
         raise ValueError("Mesh coordinates must use mm.")
@@ -236,7 +359,8 @@ def load_mesh(payload: bytes) -> Mesh:
             raise ValueError(f"Mesh field {key} must contain integer indices.")
     return _build_mesh(
         data.get("name", "Imported mesh"),
-        data["nodes"], data["tetrahedra"], data["fixed_nodes"], data["load_nodes"]
+        data["nodes"], data["tetrahedra"], data["fixed_nodes"], data["load_nodes"],
+        face_selection=_json_face_selection(data), prescribed_dofs=data.get("prescribed_dofs", ()),
     )
 
 
@@ -295,6 +419,10 @@ def _strain_operators(nodes: np.ndarray, tetrahedra: np.ndarray):
 
 
 def _surface_force(mesh: Mesh, total: np.ndarray) -> np.ndarray:
+    if not len(mesh.load_faces):
+        if np.any(total):
+            raise ValueError("Select at least one force surface or triangle, or set all force components to zero.")
+        return np.zeros(3 * len(mesh.nodes))
     points = mesh.nodes[mesh.load_faces]
     area = np.linalg.norm(
         np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0]), axis=1
@@ -339,14 +467,22 @@ def _add_environment_loads(
         resultant += body_resultant
         load_scale = max(load_scale, float(np.max(np.abs(body_resultant))))
     if pressure:
+        if environment.pressure_faces is None:
+            pressure_faces = mesh.load_faces
+        else:
+            groups = boundary_face_groups(mesh)
+            selected = _face_indices(environment.pressure_faces, len(groups), "Pressure surfaces")
+            pressure_faces = groups[list(selected)].reshape(-1, 3)
+        if not len(pressure_faces):
+            raise ValueError("Select at least one pressure surface or triangle, or set the pressure to zero.")
         if second_order:
             # Load faces have three corner triangles followed by their center triangle.
-            triangles = mesh.load_faces.reshape(-1, 4, 3)
+            triangles = pressure_faces.reshape(-1, 4, 3)
             vertices = triangles[:, [0, 1, 2], [0, 1, 2]]
             # Quadratic vertex functions have zero average on a flat face.
             load_nodes = triangles[:, 3]
         else:
-            vertices = load_nodes = mesh.load_faces
+            vertices = load_nodes = pressure_faces
         points = mesh.nodes[vertices]
         area_normal = 0.5 * np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0])
         face_loads = -(pressure * 1e-3) * area_normal  # kPa × 1e-3 = N/mm²
@@ -378,9 +514,64 @@ def _thermal_strain(temperature: Temperature | None) -> np.ndarray:
     return strain
 
 
-def _add_thermal_loads(loads, degrees, operator, volume, elastic, thermal_strain) -> float:
-    """Integrate Bᵀ C εthermal over affine elements and return a force-balance tolerance."""
-    element_loads = (operator.transpose(0, 2, 1) @ (elastic @ thermal_strain)) * volume[:, None]
+def _temperature_face_factors(mesh, temperature, gradients, volumes) -> np.ndarray | None:
+    """Solve steady conduction between two sets of exterior faces on the corner mesh."""
+    if temperature is None or (temperature.specimen_faces is None and temperature.reference_faces is None):
+        return None
+    groups = boundary_face_groups(mesh)
+    regions = []
+    for indices, label in ((temperature.specimen_faces, "Specimen temperature"),
+                           (temperature.reference_faces, "Reference temperature")):
+        if not indices:
+            raise ValueError(f"Select at least one {label.lower()} surface or triangle for face temperature.")
+        selected = _face_indices(indices, len(groups), label)
+        faces = groups[list(selected)]
+        if groups.shape[1] == 4:
+            faces = faces[:, [0, 1, 2], [0, 1, 2]]
+        regions.append(np.unique(faces))
+    specimen, reference = regions
+    has_gradient = float(temperature.specimen_c) != float(temperature.reference_c)
+    if np.intersect1d(specimen, reference).size and has_gradient:
+        raise ValueError("Specimen and reference temperature faces share mesh nodes. Select separated faces.")
+
+    # Constant conductivity cancels from the Dirichlet problem. Tet10
+    # displacement uses the same linear, continuous corner temperature field.
+    corners = mesh.tetrahedra[:, :4]
+    node_ids, inverse = np.unique(corners, return_inverse=True)
+    connectivity = inverse.reshape(corners.shape)
+    factors = np.zeros(len(node_ids))
+    if not has_gradient:
+        return factors[connectivity]
+    specimen = np.searchsorted(node_ids, specimen)
+    reference = np.searchsorted(node_ids, reference)
+    factors[specimen] = 1.0
+    free = np.ones(len(node_ids), dtype=bool)
+    free[specimen] = free[reference] = False
+    if np.any(free):
+        local = (gradients @ gradients.transpose(0, 2, 1)) * volumes[:, None, None]
+        rows = np.broadcast_to(connectivity[:, :, None], local.shape).ravel()
+        columns = np.broadcast_to(connectivity[:, None, :], local.shape).ravel()
+        conductivity = sparse.coo_matrix((local.ravel(), (rows, columns)), shape=(len(node_ids),) * 2).tocsc()
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", MatrixRankWarning)
+                factors[free] = spsolve(conductivity[free][:, free], -(conductivity @ factors)[free], use_umfpack=False)
+        except (MatrixRankWarning, RuntimeError) as error:
+            raise ValueError("The face-temperature field could not be solved. Check the mesh and temperature regions.") from error
+        if not np.isfinite(factors).all():
+            raise ValueError("The face-temperature solve produced a nonfinite result.")
+        flux = conductivity @ factors
+        if np.max(np.abs(flux[free]), initial=0.0) > 1e-6 * max(1.0, np.max(np.abs(flux[~free]))):
+            raise ValueError("The face-temperature field did not balance heat flux. Review mesh quality.")
+    return factors[connectivity]
+
+
+def _element_thermal_loads(operator, elastic, thermal_strain):
+    return (operator.transpose(0, 2, 1) @ (thermal_strain @ elastic.T)[..., None]).squeeze(-1)
+
+
+def _add_thermal_loads(loads, degrees, element_loads) -> float:
+    """Assemble integrated Bᵀ C εthermal and return a force-balance tolerance."""
     thermal_loads = np.zeros_like(loads)
     np.add.at(thermal_loads, degrees.ravel(), element_loads.ravel())
     loads += thermal_loads
@@ -388,14 +579,21 @@ def _add_thermal_loads(loads, degrees, operator, volume, elastic, thermal_strain
     return 1e-6 * float(np.max(np.abs(thermal_loads)))
 
 
+def _maximum_principal(stress: np.ndarray) -> np.ndarray:
+    xx, yy, zz, xy, yz, xz = stress.T
+    tensor = np.stack((xx, xy, xz, xy, yy, yz, xz, yz, zz), axis=1).reshape(-1, 3, 3)
+    return np.linalg.eigvalsh(tensor)[:, -1]
+
+
 def solve(mesh: Mesh, young_mpa: float, poisson: float, force_n, *,
           environment: Environment = Environment()) -> Result:
     """Solve static elasticity with fixed translations and area-weighted loading.
 
     The supplied force is the total global XYZ vector applied uniformly over
-    the marked load faces. Signed pressure on those faces is inward when
-    positive. Gravity uses the supplied mass density throughout the solid.
-    A uniform temperature change creates free isotropic expansion strain.
+    the marked load faces. Signed pressure on the selected pressure faces is
+    inward when positive. Gravity uses the supplied mass density throughout the
+    solid. Temperature creates isotropic expansion strain, either uniformly or
+    from a steady field with prescribed surface temperatures.
     Stress is one constant tensor per tetrahedron with components xx, yy, zz,
     xy, yz and xz. The residual is the maximum absolute imbalance among free
     degrees of freedom.
@@ -421,28 +619,18 @@ def solve(mesh: Mesh, young_mpa: float, poisson: float, force_n, *,
         (local.ravel(), (np.repeat(degrees, 12, axis=1).ravel(), np.tile(degrees, (1, 12)).ravel())),
         shape=(count, count),
     ).tocsc()
-    fixed = (3 * mesh.fixed_nodes[:, None] + np.arange(3)).ravel()
-    free = np.ones(count, dtype=bool)
-    free[fixed] = False
+    free, displacement = _mechanical_boundary(mesh)
     loads = _surface_force(mesh, total)
     resultant, tolerance = _add_environment_loads(mesh, volume, loads, total, environment)
     thermal_strain = _thermal_strain(environment.temperature)
+    gradients = np.stack((b[:, 0, 0::3], b[:, 1, 1::3], b[:, 2, 2::3]), axis=2)
+    temperature_factors = _temperature_face_factors(mesh, environment.temperature, gradients, volume)
+    if temperature_factors is not None:
+        thermal_strain = temperature_factors.mean(axis=1)[:, None] * thermal_strain
     if thermal_strain.any():
-        tolerance = max(tolerance, _add_thermal_loads(loads, degrees, b, volume, d, thermal_strain))
-    displacement = np.zeros(count)
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", MatrixRankWarning)
-            displacement[free] = spsolve(matrix[free][:, free], loads[free], use_umfpack=False)
-    except (MatrixRankWarning, RuntimeError) as error:
-        raise ValueError("The stiffness system could not be solved. Check the mesh and supports.") from error
-    if not np.isfinite(displacement).all():
-        raise ValueError("The stiffness system produced a nonfinite displacement.")
-    force_error = matrix @ displacement - loads
-    residual = float(np.max(np.abs(force_error[free])))
-    reactions = force_error.reshape(-1, 3)[mesh.fixed_nodes].sum(axis=0)
-    if residual > tolerance or np.max(np.abs(reactions + resultant)) > tolerance:
-        raise ValueError("The solution failed the force balance check. Review mesh quality and supports.")
+        element_loads = _element_thermal_loads(b, d, thermal_strain) * volume[:, None]
+        tolerance = max(tolerance, _add_thermal_loads(loads, degrees, element_loads))
+    reactions, residual = _solve_mechanical_balance(matrix, loads, free, displacement, resultant, tolerance)
 
     strain = (b @ displacement[degrees, None]).squeeze(-1)
     stress = (strain - thermal_strain) @ d.T
@@ -455,5 +643,5 @@ def solve(mesh: Mesh, young_mpa: float, poisson: float, force_n, *,
         raise ValueError("The solution produced a nonfinite stress.")
     return Result(
         _readonly(displacement.reshape(-1, 3)), _readonly(vm),
-        _readonly(stress), _readonly(reactions), residual
+        _readonly(stress), _readonly(reactions), residual, _readonly(_maximum_principal(stress)),
     )

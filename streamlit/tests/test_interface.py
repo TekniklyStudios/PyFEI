@@ -27,7 +27,7 @@ class StreamlitInterfaceTests(unittest.TestCase):
         self.assertEqual(page.metric[2].value, "100 N")
         self.assertEqual(len(page.get("download_button")), 3)
 
-        field = next(widget for widget in page.radio if widget.label == "View field")
+        field = next(widget for widget in page.selectbox if widget.label == "View field")
         field.set_value("von Mises stress").run()
         self.assertFalse(page.exception)
         self.assertEqual(len(page.metric), 3)

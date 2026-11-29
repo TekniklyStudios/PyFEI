@@ -42,7 +42,7 @@
                     await Plotly.animate(chart, readyFrames[pending], drawOptions);
                     shown = pending;
                     slider.value = pending * Number(slider.step);
-                    slider.setAttribute("aria-valuetext", `${slider.value}% applied load`);
+                    slider.setAttribute("aria-valuetext", `${slider.value}% of prescribed conditions`);
                     loadLabel.value = `${slider.value}%`;
                 }
             })().finally(() => { rendering = null; });
@@ -82,6 +82,6 @@
     });
     slider.disabled = false;
     playButton.disabled = false;
-    slider.setAttribute("aria-valuetext", "100% applied load");
+    slider.setAttribute("aria-valuetext", "100% of prescribed conditions");
     if (settings.autoplay && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) play();
 })();

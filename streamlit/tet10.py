@@ -8,11 +8,9 @@ integration is exact for the resulting quadratic stiffness integrand.
 from __future__ import annotations
 
 import json
-import warnings
 
 import numpy as np
 from scipy import sparse
-from scipy.sparse.linalg import MatrixRankWarning, spsolve
 
 from pyfea_solver import (
     Environment,
@@ -24,10 +22,16 @@ from pyfea_solver import (
     _array,
     _boundary,
     _elasticity,
-    _node_set,
+    _element_thermal_loads,
+    _json_face_selection,
+    _maximum_principal,
+    _mechanical_boundary,
     _readonly,
-    _selected_faces,
+    _resolve_face_selection,
+    _solve_mechanical_balance,
+    _temperature_face_factors,
     _thermal_strain,
+    _validated_prescribed_dofs,
 )
 
 
@@ -57,7 +61,8 @@ def _size_check(node_count: int, cell_count: int) -> None:
         raise ValueError(f"Use 10–{MAX_TET10_NODES:,} nodes and 1–{MAX_TET10_ELEMENTS:,} Tet10 elements.")
 
 
-def _build_tet10(name, coordinates, connectivity, fixed_nodes, load_nodes) -> Mesh:
+def _build_tet10(name, coordinates, connectivity, fixed_nodes, load_nodes, *, face_selection=None,
+                 prescribed_dofs=()) -> Mesh:
     if not isinstance(name, str) or not name.strip() or len(name) > 80:
         raise ValueError("Mesh name must be a nonempty string of up to 80 characters.")
     nodes = _array(coordinates, (0, 3), "iuf", "Nodes").astype(np.float64, copy=True)
@@ -109,21 +114,18 @@ def _build_tet10(name, coordinates, connectivity, fixed_nodes, load_nodes) -> Me
     if len(np.unique(nodes, axis=0)) != len(nodes):
         raise ValueError("The mesh contains distinct node IDs at the same coordinates.")
 
-    fixed = _node_set(fixed_nodes, len(nodes), "Fixed node set")
-    loaded = _node_set(load_nodes, len(nodes), "Load node set")
-    if np.intersect1d(fixed, loaded).size:
-        raise ValueError("Fixed and load node sets must be disjoint.")
-
     exterior, owners = _boundary(cells[:, :4])
     boundary_keys = _edge_keys(exterior[:, [[0, 1], [1, 2], [2, 0]]], len(nodes))
     face_midsides = edge_midsides[np.searchsorted(unique_edges, boundary_keys)]
     faces = np.column_stack((exterior, face_midsides))
-    fixed_faces = _selected_faces(faces, fixed, len(nodes), "Fixed node set")
-    load_faces = _selected_faces(faces, loaded, len(nodes), "Load node set")
+    fixed, loaded, fixed_faces, load_faces, selection = _resolve_face_selection(
+        faces, fixed_nodes, load_nodes, len(nodes), face_selection,
+    )
     return Mesh(
         name.strip(), _readonly(nodes), _readonly(cells), _readonly(fixed), _readonly(loaded),
         _readonly(_triangulate(faces)), _readonly(np.repeat(owners, 4)),
         _readonly(_triangulate(fixed_faces)), _readonly(_triangulate(load_faces)),
+        face_selection=selection, prescribed_dofs=_validated_prescribed_dofs(prescribed_dofs, len(nodes)),
     )
 
 
@@ -145,9 +147,13 @@ def promote_mesh(mesh: Mesh) -> Mesh:
         edge_ids = _edge_keys(faces[:, [[0, 1], [1, 2], [2, 0]]], count)
         return np.union1d(original_ids, count + np.searchsorted(unique_edges, edge_ids))
 
+    if mesh.face_selection is not None:
+        return _build_tet10(mesh.name, nodes, cells, None, None, face_selection=mesh.face_selection,
+                            prescribed_dofs=mesh.prescribed_dofs)
     return _build_tet10(
         mesh.name, nodes, cells, promote_face_nodes(mesh.fixed_faces, mesh.fixed_nodes),
         promote_face_nodes(mesh.load_faces, mesh.load_nodes),
+        prescribed_dofs=mesh.prescribed_dofs,
     )
 
 
@@ -162,7 +168,7 @@ def load_tet10_mesh(payload: bytes) -> Mesh:
     required = {"nodes", "tetrahedra", "fixed_nodes", "load_nodes"}
     if not isinstance(data, dict) or not required <= data.keys():
         raise ValueError("Mesh JSON needs nodes, tetrahedra, fixed_nodes and load_nodes.")
-    if set(data) - required - {"name", "units", "element_type"}:
+    if set(data) - required - {"name", "units", "element_type", "fixed_face_ids", "load_face_ids", "prescribed_dofs"}:
         raise ValueError("Mesh JSON contains unsupported fields.")
     if data.get("units", "mm") != "mm" or data.get("element_type", "Tet10") != "Tet10":
         raise ValueError("Tet10 mesh coordinates must use mm and element_type must be Tet10 when supplied.")
@@ -179,7 +185,8 @@ def load_tet10_mesh(payload: bytes) -> Mesh:
     if any(type(index) is not int for key in ("fixed_nodes", "load_nodes") for index in data[key]):
         raise ValueError("Fixed and loaded node sets must contain integer indices.")
     return _build_tet10(data.get("name", "Imported mesh"), data["nodes"], data["tetrahedra"],
-                        data["fixed_nodes"], data["load_nodes"])
+                        data["fixed_nodes"], data["load_nodes"], face_selection=_json_face_selection(data),
+                        prescribed_dofs=data.get("prescribed_dofs", ()))
 
 
 def _strain_operator(barycentric: np.ndarray, linear_gradients: np.ndarray) -> np.ndarray:
@@ -209,6 +216,10 @@ def _linear_geometry(mesh: Mesh) -> tuple[np.ndarray, np.ndarray]:
 
 def _surface_force(mesh: Mesh, force: np.ndarray) -> np.ndarray:
     """Exact nodal equivalent of uniform traction over straight six-node faces."""
+    if not len(mesh.load_faces):
+        if np.any(force):
+            raise ValueError("Select at least one force surface or triangle, or set all force components to zero.")
+        return np.zeros(3 * len(mesh.nodes))
     # Each six-node face is emitted as three corner triangles and a center
     # triangle. The center triangle contains the three original edge nodes.
     corner_triangles = mesh.load_faces.reshape(-1, 4, 3)
@@ -267,40 +278,40 @@ def solve_tet10(mesh: Mesh, young_mpa: float, poisson: float, force_n, *,
     columns = np.broadcast_to(degrees[:, None, :], local_stiffness.shape).ravel()
     matrix = sparse.coo_matrix((local_stiffness.ravel(), (rows, columns)), shape=(count, count)).tocsc()
     del local_stiffness, rows, columns
-    free = np.ones(count, dtype=bool)
-    free[(3 * mesh.fixed_nodes[:, None] + np.arange(3)).ravel()] = False
+    free, displacement = _mechanical_boundary(mesh)
     loads = _surface_force(mesh, total)
     resultant, tolerance = _add_environment_loads(mesh, volume, loads, total, environment)
     thermal_strain = _thermal_strain(environment.temperature)
+    temperature_factors = _temperature_face_factors(mesh, environment.temperature, gradients, volume)
     if thermal_strain.any():
-        # With uniform temperature and affine geometry, B varies linearly and its centroid average is exact.
-        average_operator = _strain_operator(np.full(4, 0.25), gradients)
-        tolerance = max(tolerance, _add_thermal_loads(loads, degrees, average_operator, volume, elastic, thermal_strain))
-    displacement = np.zeros(count)
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", MatrixRankWarning)
-            displacement[free] = spsolve(matrix[free][:, free], loads[free], use_umfpack=False)
-    except (MatrixRankWarning, RuntimeError) as error:
-        raise ValueError("The stiffness system could not be solved. Check the mesh and supports.") from error
-    if not np.isfinite(displacement).all():
-        raise ValueError("The stiffness system produced a nonfinite displacement.")
-    error = matrix @ displacement - loads
-    residual = float(np.max(np.abs(error[free])))
-    reactions = error.reshape(-1, 3)[mesh.fixed_nodes].sum(axis=0)
-    if residual > tolerance or np.max(np.abs(reactions + resultant)) > tolerance:
-        raise ValueError("The solution failed the force balance check. Review mesh quality and supports.")
+        if temperature_factors is None:
+            # Uniform temperature and affine geometry make the centroid average exact.
+            operator = _strain_operator(np.full(4, 0.25), gradients)
+            element_loads = _element_thermal_loads(operator, elastic, thermal_strain) * volume[:, None]
+        else:
+            # Linear temperature times the Tet10 strain operator is quadratic.
+            element_loads = np.zeros_like(degrees, dtype=np.float64)
+            for point in _GAUSS_POINTS:
+                point_strain = (temperature_factors @ point)[:, None] * thermal_strain
+                element_loads += _element_thermal_loads(_strain_operator(point, gradients), elastic, point_strain)
+            element_loads *= volume[:, None] / 4
+        tolerance = max(tolerance, _add_thermal_loads(loads, degrees, element_loads))
+    reactions, residual = _solve_mechanical_balance(matrix, loads, free, displacement, resultant, tolerance)
 
     local_displacement = displacement[degrees, None]
     peak_stress = np.empty((len(mesh.tetrahedra), 6))
     peak_equivalent = np.full(len(mesh.tetrahedra), -np.inf)
-    for corner in np.eye(4):
+    peak_principal = np.full(len(mesh.tetrahedra), -np.inf)
+    for index, corner in enumerate(np.eye(4)):
         strain = (_strain_operator(corner, gradients) @ local_displacement).squeeze(-1)
-        stress = (strain - thermal_strain) @ elastic.T
+        corner_thermal = thermal_strain if temperature_factors is None else temperature_factors[:, index, None] * thermal_strain
+        stress = (strain - corner_thermal) @ elastic.T
         equivalent = _von_mises(stress)
         if not np.isfinite(equivalent).all():
             raise ValueError("The solution produced a nonfinite stress.")
         hotter = equivalent > peak_equivalent
         peak_stress[hotter], peak_equivalent[hotter] = stress[hotter], equivalent[hotter]
+        # The largest eigenvalue is convex in affine element stress.
+        np.maximum(peak_principal, _maximum_principal(stress), out=peak_principal)
     return Result(_readonly(displacement.reshape(-1, 3)), _readonly(peak_equivalent),
-                  _readonly(peak_stress), _readonly(reactions), residual)
+                  _readonly(peak_stress), _readonly(reactions), residual, _readonly(peak_principal))

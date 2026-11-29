@@ -22,14 +22,14 @@ and optional connection to the public website.
 
 1. Set **Mesh source** to **Upload CAD**. Choose a watertight STL or one closed STEP solid (`.step` or `.stp`). Set the STL source units if needed. STEP is converted to millimeters by the CAD importer.
 2. Choose a target element size and select **Generate mesh**. Use a larger element size if the mesh exceeds the selected solver's limit.
-3. Use **Locate a surface** to identify a boundary in blue. Add one or more surfaces to **Fixed surfaces** and **Loaded surfaces**. The two groups must have disjoint mesh nodes. Teal marks fixed surfaces and amber marks loaded surfaces.
+3. Use **Locate a surface** or **Locate an individual triangle** to identify a boundary. Assign surfaces or specific triangles independently to fixed support and applied force. The same controls can be enabled on an example or an imported mesh JSON.
 4. Set the material and load, then select **Run analysis**. The Tet10 option adds straight-edge midside nodes to the generated mesh.
 
 The CAD path uses separately installed [Gmsh](https://gmsh.info/#Licensing) for meshing. Gmsh is distributed under its own GPL license. For the hosted app, the root `packages.txt` installs the Debian Gmsh program through [Streamlit Community Cloud](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/app-dependencies#apt-get-dependencies). For the local app, install Gmsh on `PATH` or install the official `gmsh` Python distribution in the interpreter that runs Streamlit. Geometry uploads are limited to 4 MiB and STL files to 20,000 triangles. Surface sheets, open STL files, and multi-solid assemblies require separate preparation.
 
 ## Upload an existing mesh JSON
 
-Save the example below as `tetra.json` and choose **Upload Tet4 JSON**. The mesh must be a single solid connected through shared faces. Mesh and CSV IDs are zero-based. `fixed_nodes` and `load_nodes` must describe disjoint sets of complete exterior triangles. The browser solver accepts up to 2 MiB, 5,000 nodes and 6,000 tetrahedra. Prepare meshes with a mesh generator that checks global intersections.
+Save the example below as `tetra.json`, select Tet4, and choose **Upload mesh JSON**. The mesh must be a single solid connected through shared faces. Mesh and CSV IDs are zero-based. With node sets alone, `fixed_nodes` and `load_nodes` must describe disjoint sets of complete exterior triangles. Browser selections use exact face IDs, so adjacent assignments can share nodes. The triangle chooser displays one-based numbers. The browser solver accepts up to 2 MiB, 5,000 nodes and 6,000 tetrahedra. Prepare meshes with a mesh generator that checks global intersections.
 
 ```json
 {
@@ -48,15 +48,25 @@ The workbench uses small-strain linear elasticity in mm, N and MPa and applies a
 
 ## Environment loads and playback
 
-Expand **Environment** in **Analysis setup** to change gravity and pressure. **Earth (−Z)** uses 9.80665 m/s² along the global negative Z axis. **Custom** lets you enter an XYZ acceleration vector. Density controls the solid's weight and starts at the material preset's illustrative value. Change it to match the actual material.
+Expand **Environment** in **Analysis setup**. Earth, Mars, the Moon, and Neptune use 9.80665, 3.71, 1.62, and 11.15 m/s² along global −Z. **Custom** accepts an XYZ acceleration vector. Density controls the solid's weight and starts at the material preset's illustrative value. The Neptune choice is a reference gravitational acceleration. [NASA planetary fact sheet](https://nssdc.gsfc.nasa.gov/planetary/factsheet/) · [JPL physical parameters](https://ssd.jpl.nasa.gov/planets/phys_par.html)
 
-**Pressure difference (kPa)** acts perpendicular to each selected loaded face. Positive pressure pushes inward and negative pressure pulls outward.
+**Pressure difference (kPa)** acts perpendicular to the chosen exterior faces. Positive pressure pushes inward and negative pressure pulls outward. Use **Choose separate pressure surfaces** to select faces or triangles independently of the applied force.
 
-Enable **Temperature** to model expansion or contraction of the entire solid. Enter the stress-free reference temperature and uniform specimen temperature in °C. The linear thermal expansion coefficient is entered in µm/(m·°C) and starts at the selected material's illustrative value. A positive temperature change usually expands the part. Fixed supports can restrain that expansion and create stress. Use a reference temperature that matches the model's unloaded, stress-free geometry. The structural solver takes the temperature directly as an input.
+Enable **Temperature change**. In **Uniform solid**, enter a stress-free reference temperature and the temperature of the entire part. In **Selected faces**, assign specimen and reference temperatures to separate face sets. Faces carrying different temperatures cannot share nodes. The solver finds the steady field with constant isotropic conductivity, insulated unassigned boundaries, and no internal heat sources. The temperature varies linearly within each element for both element types. Mechanical displacement remains quadratic with Tet10. The expansion coefficient is in µm/(m·°C) and starts at the material preset's illustrative value. The fused silica preset uses properties representative of fused silica near room temperature. [Corning fused silica data](https://www.corning.com/media/worldwide/csm/documents/Semiconductor_Technologies_Solutions/Corning_HPFSWafer_DataSheet.pdf)
 
 Gravity, pressure and thermal expansion affect the same solution as the XYZ force. Set all three force components to zero for an environment-only run. The **Run JSON** download records the environment used for the solve.
 
-The result viewer plays the prepared frames from zero to full load. Use the player controls to pause, replay, or inspect a frame. The frame percentage scales the combined linear static response, including the temperature change. The metrics and downloads report the full solution.
+### Result contours and checks
+
+**View field** shows total and X, Y, or Z displacement, von Mises stress, maximum principal stress, or equivalent elastic strain. The color scale and the low and high values refer to the selected view at 100%. Signed fields keep zero at the center of the color scale. The equivalent elastic strain shown in microstrain is von Mises stress divided by Young’s modulus for this isotropic elastic model. [Equivalent elastic strain definition](https://ansyshelp.ansys.com/public/Views/Secured/corp/v242/en/ans_thry/thy_post12.html)
+
+**Cross-section** cuts the reference mesh on an X, Y or Z plane. Nodal displacement is interpolated on the cut and the cut moves with its material during replay. Stress and strain use the owning element’s values. **Display units** changes the viewer and result readouts between metric and US customary. Inputs and file exports use their labeled units.
+
+Playback scales the prescribed conditions from 0% to 100% through 21 static snapshots. **Material strength check** compares the full result to a supplied limit. Use von Mises stress with an appropriate yield strength or maximum principal stress with an appropriate tensile strength. An exceeded limit leaves the elastic results available for diagnosis.
+
+### Analytical validation presets
+
+Select **Validation presets** to load a bar under tension, cantilever beam, uniaxial stress, free thermal expansion, fully restrained uniaxial expansion, pure shear, or Poisson contraction. Each preset displays its reference equation. Open **\* About this test** to read the setup, purpose, and limitations. After solving, compare the measured result with the equation in the results table.
 
 ## Tests
 

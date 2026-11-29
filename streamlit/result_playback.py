@@ -22,7 +22,7 @@ body { margin: 0; color: #e3edf6; background: #101e2c; font: 14px system-ui, san
 <div class="playback" role="group" aria-label="Result playback">
   <button type="button" id="play" disabled>Play</button>
   <button type="button" id="pause" disabled>Pause</button>
-  <label for="applied-load">Applied load</label>
+  <label for="applied-load">Applied fraction</label>
   <input id="applied-load" type="range" min="0" max="100" step="5" value="100" disabled>
   <output id="load-factor" for="applied-load" aria-live="off">100%</output>
 </div>

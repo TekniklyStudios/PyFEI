@@ -12,7 +12,10 @@ import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
 
-from cad_view import EMPTY_SELECTION, CadPreview, MeshSelection, cad_selection
+from browser_results import RESULT_FIELDS, UNIT_SYSTEMS, color_limits, contour, principal_field
+from cad_assign import face_assignment_ids
+from cad_view import (EMPTY_SELECTION, CadPreview, MeshSelection, boundary_overlay, cad_selection,
+                      customize_mesh_selection, environment_face_controls)
 from compute_broker import BrokerError, SqliteBroker, SupabaseBroker
 from compute_protocol import environment_payload, job_fingerprint, make_job, parse_result
 from pyfea_solver import (
@@ -28,8 +31,11 @@ MATERIALS = {
     "Aluminum · illustrative": (69_000.0, 0.33, 2700.0, 23.0),
     "Steel · illustrative": (200_000.0, 0.30, 7850.0, 12.0),
     "PLA · illustrative, isotropic": (3_000.0, 0.35, 1240.0, 68.0),
+    "Fused silica · illustrative": (72_700.0, 0.16, 2201.0, 0.52),
     "Custom": (69_000.0, 0.33, 2700.0, 23.0),
 }
+GRAVITY_PRESETS = {"Earth (−Z)": 9.80665, "Mars (−Z)": 3.71, "Moon (−Z)": 1.62, "Neptune (−Z)": 11.15}
+LIMIT_OPTIONS = ("Off", "Yield strength (von Mises)", "Tensile strength (principal stress)")
 SUPPORT_COLOR = "#49cfc7"
 LOAD_COLOR = "#ffb866"
 
@@ -43,6 +49,7 @@ class RunInputs(NamedTuple):
     force_n: tuple[float, float, float]
     target: str
     environment: Environment
+    validation_name: str | None = None
 
 
 class PendingRun(NamedTuple):
@@ -129,6 +136,8 @@ def track_pc_run(broker, pending: PendingRun, inputs: RunInputs, mesh: Mesh | No
         if inputs == pending.inputs and mesh is not None:
             try:
                 result = parse_result(state["result"], pending.fingerprint, mesh)
+                if mesh.tetrahedra.shape[1] == 10 and result.max_principal_stress_mpa is None:
+                    raise ValueError("This Tet10 result came from an older PC worker. Update and restart the worker for the new stress fields.")
                 st.session_state["accepted_run"] = (inputs, result)
             except ValueError as error:
                 st.session_state["pc_notice"] = str(error)
@@ -165,42 +174,42 @@ def _selected_triangles(faces, selected):
     return np.fromiter((tuple(face) in keys for face in np.sort(faces, axis=1)), bool, len(faces))
 
 
-def viewport(mesh: Mesh | CadPreview, result: Result | None, field: str, scale: float,
-             show_edges: bool, mesh_id: str, *, edge_nodes=None) -> go.Figure:
-    """Plot exterior triangles and map stress from their owning tetrahedra."""
-    points = mesh.nodes if result is None else mesh.nodes + scale * result.displacement_mm
-    faces = mesh.boundary_faces
-    options = {"color": "#66839d", "lighting": {"ambient": 0.66, "diffuse": 0.58}}
-    if result is not None and field != "Setup":
-        options = {"colorscale": "Turbo", "cmin": 0, "showscale": True,
-                   "lighting": {"ambient": 0.85, "diffuse": 0.25}}
-        if field == "Displacement":
-            options.update(intensity=np.linalg.norm(result.displacement_mm, axis=1),
-                           intensitymode="vertex", colorbar={"title": {"text": "mm"}})
-        else:
-            options.update(intensity=result.von_mises_mpa[mesh.boundary_cells],
-                           intensitymode="cell", colorbar={"title": {"text": "MPa"}})
-        options["cmax"] = max(float(np.max(options["intensity"])), np.finfo(float).tiny)
+def assignment_groups(mesh):
+    support = "Prescribed displacement" if isinstance(mesh, Mesh) and mesh.prescribed_dofs else "Fixed support"
+    groups = [(mesh.fixed_faces, SUPPORT_COLOR, support), (mesh.load_faces, LOAD_COLOR, "Loaded surface")]
+    if isinstance(mesh, CadPreview):
+        groups = [(mesh.focus_faces, "#7eb7ff", "Located boundary"), *groups,
+                  (mesh.pressure_faces, "#cf93ff", "Pressure"),
+                  (mesh.specimen_faces, "#fc7676", "Specimen temperature"),
+                  (mesh.reference_faces, "#9ec6ee", "Reference temperature")]
+    return [(triangles, color, label) for triangles, color, label in groups if triangles is not None and len(triangles)]
 
-    if field == "Setup":
-        patches = [(mesh.fixed_faces, SUPPORT_COLOR, "Fixed support"),
-                   (mesh.load_faces, LOAD_COLOR, "Loaded surface")]
-        if isinstance(mesh, CadPreview):
-            patches.append((mesh.focus_faces, "#7eb7ff", "Located surface"))
+
+def viewport(points, faces, edges, units, view_id, *, groups=(), field_data=None) -> go.Figure:
+    """Plot exterior triangles and map stress from their owning tetrahedra."""
+    options = {"color": "#66839d", "lighting": {"ambient": 0.66, "diffuse": 0.58}}
+    if field_data is not None:
+        intensity, association, unit, signed, limits = field_data
+        vmin, vmax, low, high = limits
+        ticks = sorted({vmin, vmax} | ({0.0} if signed else set())) if low != high else [low]
+        options = {"colorscale": "RdBu_r" if signed else "Turbo", "cmin": vmin, "cmax": vmax,
+                   "intensity": intensity, "intensitymode": association, "showscale": True,
+                   "colorbar": {"title": {"text": unit}, "tickvals": ticks, "tickformat": ".4~g"},
+                   "lighting": {"ambient": 0.85, "diffuse": 0.25}}
+
+    if groups:
         taken = np.zeros(len(faces), dtype=bool)
         traces = []
-        for triangles, color, label in patches:
-            if len(triangles):
-                available = _selected_triangles(faces, triangles) & ~taken
-                taken |= available
-                if available.any():
-                    traces.append(section_mesh(points, faces[available], color=color, name=label,
-                                               lighting={"ambient": 1}, showlegend=True))
+        for triangles, color, label in groups:
+            available = _selected_triangles(faces, triangles) & ~taken
+            taken |= available
+            if available.any():
+                traces.append(section_mesh(points, faces[available], color=color, name=label,
+                                           lighting={"ambient": 1}, showlegend=True))
         fig = go.Figure([section_mesh(points, faces[~taken], name="Exterior", **options), *traces])
     else:
         fig = go.Figure(section_mesh(points, faces, name="Exterior", **options))
-    if show_edges:
-        edges = mesh_edges(faces) if edge_nodes is None else edge_nodes
+    if len(edges):
         lines = mesh_lines(points, edges)
         fig.add_trace(go.Scatter3d(x=lines[:, 0], y=lines[:, 1], z=lines[:, 2],
                                    mode="lines", line={"color": "#a9becd", "width": 1},
@@ -212,10 +221,10 @@ def viewport(mesh: Mesh | CadPreview, result: Result | None, field: str, scale: 
         paper_bgcolor="#101e2c", font={"color": "#e3edf6"},
         legend={"orientation": "h", "x": 0.02, "y": 0.02, "bgcolor": "#101e2c"},
         scene={"aspectmode": "data", "bgcolor": "#101e2c",
-               "xaxis": {**axis, "title": "X / mm"}, "yaxis": {**axis, "title": "Y / mm"},
-               "zaxis": {**axis, "title": "Z / mm"},
+               "xaxis": {**axis, "title": f"X / {units.length}"}, "yaxis": {**axis, "title": f"Y / {units.length}"},
+               "zaxis": {**axis, "title": f"Z / {units.length}"},
                "camera": {"eye": {"x": 1.65, "y": -1.6, "z": 1.15}}},
-        uirevision=mesh_id,
+        uirevision=view_id,
     )
     return fig
 
@@ -233,16 +242,24 @@ def result_downloads(mesh: Mesh, result: Result, inputs: RunInputs):
     nodal = np.column_stack((mesh.nodes, result.displacement_mm,
                              np.linalg.norm(result.displacement_mm, axis=1)))
     node_columns = ["node_id", "x_mm", "y_mm", "z_mm", "ux_mm", "uy_mm", "uz_mm", "displacement_mm"]
-    element_columns = ["element_id", *[f"{name}_mpa" for name in STRESS_COMPONENTS], "von_mises_mpa"]
-    element = np.column_stack((result.stress_mpa, result.von_mises_mpa))
+    element_columns = ["element_id", *[f"{name}_mpa" for name in STRESS_COMPONENTS], "von_mises_mpa",
+                       "maximum_principal_mpa", "equivalent_elastic_strain_mm_per_mm"]
+    element = np.column_stack((result.stress_mpa, result.von_mises_mpa, principal_field(result),
+                               result.von_mises_mpa / inputs.young_mpa))
+    fixed_face_ids, load_face_ids = face_assignment_ids(mesh)
     summary = {"mesh": mesh.name, "mesh_id": inputs.mesh_id, "nodes": len(mesh.nodes),
                "elements": len(mesh.tetrahedra), "element_type": f"Tet{mesh.tetrahedra.shape[1]}",
                "compute_target": inputs.target, "young_modulus_mpa": inputs.young_mpa,
                "poisson_ratio": inputs.poisson, "applied_force_n": inputs.force_n,
                "environment": environment_payload(inputs.environment),
+               "fixed_face_ids": fixed_face_ids, "load_face_ids": load_face_ids,
+               "prescribed_displacements": mesh.prescribed_dofs,
                "support_reaction_n": result.reaction_n.tolist(),
                "max_displacement_mm": result.max_displacement_mm,
                "max_von_mises_mpa": result.max_von_mises_mpa,
+               "maximum_principal_mpa": float(principal_field(result).max()),
+               "max_equivalent_elastic_strain": result.max_von_mises_mpa / inputs.young_mpa,
+               "validation_preset": inputs.validation_name,
                "free_dof_residual_n": result.residual_n}
     a, b, c = st.columns(3)
     a.download_button("Node CSV", csv_file(node_columns, nodal), "pyfea-nodes.csv", "text/csv", on_click="ignore")
@@ -265,7 +282,7 @@ def select_mesh():
             mesh = make_demo(name, refinement)
             model = promote_mesh(mesh) if order == "Tet10" else mesh
             key = f"{order}:{name}:{refinement}"
-            return MeshSelection(model, model, key, key)
+            return customize_mesh_selection(MeshSelection(model, model, key, key))
         except ValueError as error:
             st.error(str(error))
             return EMPTY_SELECTION
@@ -281,10 +298,33 @@ def select_mesh():
         raw = payload.getvalue()
         mesh = load_tet10_mesh(raw) if order == "Tet10" else load_mesh(raw)
         key = f"{order}:{sha256(raw).hexdigest()}"
-        return MeshSelection(mesh, mesh, key, key)
+        return customize_mesh_selection(MeshSelection(mesh, mesh, key, key))
     except ValueError as error:
         st.error(str(error))
         return EMPTY_SELECTION
+
+
+def select_validation(order):
+    from validation_presets import VALIDATION_PRESETS, make_validation_preset
+
+    name = st.selectbox("Validation preset", tuple(VALIDATION_PRESETS), key="validation_preset")
+    preset = VALIDATION_PRESETS[name]
+    with st.popover("* About this test"):
+        st.markdown(f"**{name}**")
+        st.write(preset.description)
+        st.markdown("**Why it matters**")
+        st.write(preset.importance)
+        st.markdown("**Solver limits**")
+        st.write(preset.limitations)
+    st.latex(preset.equation)
+    lowest = 2 if name == "Pure shear" else 1
+    highest = 2 if order == "Tet10" else MAX_REFINEMENT
+    refinement = (st.select_slider("Validation mesh refinement", range(lowest, highest + 1), value=min(2, highest),
+                                  key=f"validation_refinement:{order}:{name}") if lowest < highest else lowest)
+    run = make_validation_preset(name, order, refinement)
+    st.caption(f"Young’s modulus {run.young_mpa:,.0f} MPa · Poisson ratio {run.poisson:g}")
+    key = f"validation:{order}:{name}:{refinement}"
+    return MeshSelection(run.mesh, run.mesh, key, key), name, run
 
 
 def temperature_controls(material: str, reference_expansion: float) -> Temperature | None:
@@ -299,7 +339,7 @@ def temperature_controls(material: str, reference_expansion: float) -> Temperatu
     specimen = right.number_input(
         "Specimen (°C)", min_value=MIN_TEMPERATURE_C, max_value=MAX_TEMPERATURE_C,
         value=20.0, step=1.0, format="%.2f", key="temperature_specimen_c",
-        help="The final uniform temperature throughout the part.",
+        help="The specimen temperature used throughout the part or prescribed on selected surfaces.",
     )
     expansion = st.number_input(
         "Linear expansion coefficient (µm/(m·°C))", min_value=-MAX_EXPANSION_UM_PER_M_C,
@@ -311,13 +351,14 @@ def temperature_controls(material: str, reference_expansion: float) -> Temperatu
     return Temperature(reference, specimen, expansion)
 
 
-def environment_controls(material: str, reference_density: float, reference_expansion: float) -> Environment:
+def environment_controls(selection, material: str, reference_density: float, reference_expansion: float) -> Environment:
     with st.expander("Environment"):
-        mode = st.selectbox("Gravity", ["Off", "Earth (−Z)", "Custom"], key="gravity_mode")
+        mode = st.selectbox("Gravity", ["Off", *GRAVITY_PRESETS, "Custom"], key="gravity_mode")
         gravity = (0.0, 0.0, 0.0)
         density = 0.0
-        if mode == "Earth (−Z)":
-            gravity = (0.0, 0.0, -9.80665)
+        if mode in GRAVITY_PRESETS:
+            gravity = (0.0, 0.0, -GRAVITY_PRESETS[mode])
+            st.caption(f"{gravity[2]:g} m/s² along Z")
         elif mode == "Custom":
             gravity = tuple(column.number_input(
                 f"Gravity {axis} (m/s²)", min_value=-MAX_GRAVITY_M_S2, max_value=MAX_GRAVITY_M_S2,
@@ -332,18 +373,17 @@ def environment_controls(material: str, reference_density: float, reference_expa
         pressure = st.number_input(
             "Pressure difference (kPa)", min_value=-MAX_PRESSURE_KPA, max_value=MAX_PRESSURE_KPA,
             value=0.0, step=1.0, format="%.3f", key="environment_pressure_kpa",
-            help="Acts normal to the loaded surfaces. Positive pushes inward. Negative pulls outward. Zero turns it off.",
+            help="Acts normal to the selected pressure surfaces, using the force surfaces by default. "
+                 "Positive pressure pushes inward. Negative pulls outward. Zero turns it off.",
         )
         temperature = temperature_controls(material, reference_expansion)
         st.caption("Set all force components to zero to solve with environment effects alone.")
-    return Environment(density_kg_m3=density if any(gravity) else 0.0,
-                       gravity_m_s2=gravity, pressure_kpa=pressure, temperature=temperature)
+        environment = Environment(density_kg_m3=density if any(gravity) else 0.0,
+                                  gravity_m_s2=gravity, pressure_kpa=pressure, temperature=temperature)
+        return environment_face_controls(selection, environment)
 
 
-def setup():
-    st.subheader("Analysis setup")
-    selection = select_mesh()
-    mesh = selection.model
+def general_inputs(selection):
     st.markdown("**Material**")
     material = st.selectbox("Material preset", list(MATERIALS))
     reference_e, reference_nu, reference_density, reference_expansion = MATERIALS[material]
@@ -361,10 +401,25 @@ def setup():
     force = tuple(column.number_input(f"F{axis} (N)", min_value=-1.0e6, max_value=1.0e6,
                                       value=default, step=1.0, format="%.2f")
                   for column, axis, default in zip(st.columns(3), "xyz", (0.0, 0.0, -100.0)))
-    st.caption("Force is spread over the loaded surface by triangle area. The fixed surface has zero displacement.")
-    environment = environment_controls(material, reference_density, reference_expansion)
+    st.caption("Force is distributed by area over the loaded triangles. Fixed nodes have zero displacement.")
+    environment = environment_controls(selection, material, reference_density, reference_expansion)
+    return young, poisson, force, environment
+
+
+def setup():
+    st.subheader("Analysis setup")
+    mode = st.radio("Workflow", ["Build a model", "Validation presets"], horizontal=True, key="workflow")
+    validation_name = None
+    if mode == "Validation presets":
+        order = st.radio("Element", ["Tet4", "Tet10"], horizontal=True, key="validation_order")
+        selection, validation_name, run = select_validation(order)
+        young, poisson, force, environment = run.young_mpa, run.poisson, run.force_n, run.environment
+    else:
+        selection = select_mesh()
+        young, poisson, force, environment = general_inputs(selection)
+    mesh = selection.model
     target, broker, pc_access = choose_compute()
-    inputs = RunInputs(selection.job_id, young, poisson, force, target, environment)
+    inputs = RunInputs(selection.job_id, young, poisson, force, target, environment, validation_name)
     pending = st.session_state.get("pending_run")
     online = False
     if pc_access and pending is None:
@@ -378,13 +433,20 @@ def setup():
                 st.button("Check worker")
     note = st.session_state.pop("pc_notice", None)
     if note:
-        st.warning(note)
+        st.error(note)
     second_order = mesh is not None and mesh.tetrahedra.shape[1] == 10
     website_limit = second_order and len(mesh.tetrahedra) > 500
     if target == "Website" and website_limit:
         st.info("The website runs up to 500 Tet10 elements. Select a coarser mesh or use your computer.")
     may_run = ((target == "Website" and not website_limit)
                or (pc_access and online and pending is None))
+    if may_run and mesh is not None and validation_name is None:
+        if not len(mesh.fixed_faces) and not mesh.prescribed_dofs:
+            st.warning("Select at least one fixed surface or triangle to restrain the part.")
+            may_run = False
+        elif any(force) and not len(mesh.load_faces):
+            st.warning("Select a loaded surface or triangle for the applied force, or set the force to zero.")
+            may_run = False
     if st.button("Run analysis", type="primary", width="stretch", disabled=mesh is None or not may_run):
         st.session_state.pop("accepted_run", None)
         try:
@@ -405,6 +467,126 @@ def setup():
     elif pending:
         st.caption("Switch to your computer to see the pending job.")
     return selection, inputs
+
+
+def show_view(selection, result, inputs, units):
+    from section_view import plane_section
+
+    st.subheader("Model viewer")
+    mesh = selection.model
+    display = boundary_overlay(selection, inputs.environment)
+    summary = mesh if mesh is not None else display
+    st.text(f"{summary.name}  ·  {len(summary.nodes):,} nodes  ·  {len(summary.tetrahedra):,} tetrahedra")
+    options = ["Setup", *RESULT_FIELDS] if result is not None else ["Setup"]
+    field = st.selectbox("View field", options, index=0 if result is None else 1)
+    left, right = st.columns(2)
+    show_edges = left.checkbox("Show mesh edges", value=True)
+    view = right.selectbox("View geometry", ("Exterior", "Cross-section"), disabled=mesh is None)
+    if mesh is None:
+        view = "Exterior"
+    active_result = None if field == "Setup" else result
+    model = mesh if active_result is not None or view == "Cross-section" else display
+    scale = 0.0
+    if active_result is not None and result.max_displacement_mm > 0:
+        extent = max(float(np.ptp(mesh.nodes, axis=0).max()), 1e-12)
+        recommended = min(10_000.0, max(1.0, 0.12 * extent / result.max_displacement_mm))
+        scale = st.slider("Displayed deformation scale", 0.0, float(max(10, np.ceil(recommended * 2))),
+                          float(np.round(recommended, 1)), help="Scales the shape in the viewer only.")
+    points, faces = model.nodes, model.boundary_faces
+    offsets = None if active_result is None else result.displacement_mm
+    owners = None if active_result is None else mesh.boundary_cells
+    section = None
+    if view == "Cross-section":
+        plane, position = st.columns(2)
+        axis = "XYZ".index(plane.selectbox("Normal axis", tuple("XYZ")))
+        lower, upper = float(points[:, axis].min()), float(points[:, axis].max())
+        fraction = position.slider("Position across part (%)", 0, 100, 50)
+        coordinate = lower + fraction / 100 * (upper - lower)
+        st.caption(f"Reference plane · {'XYZ'[axis]} = {coordinate * units.length_factor:.4g} {units.length}")
+        section = plane_section(mesh, axis, coordinate)
+        points, faces, owners = section.points, section.triangles, section.triangle_cells
+        if not len(faces):
+            st.info("This plane has no area inside the solid. Move the section toward the part.")
+            return
+        if offsets is not None:
+            offsets = section.interpolate(offsets)
+
+    edges = np.empty((0, 2), dtype=int)
+    if show_edges:
+        edges = section.edges if section is not None else mesh_edges(faces)
+    points = points * units.length_factor
+    view_id = f"{selection.view_id}:{view}:{units.length}"
+    if active_result is None:
+        groups = assignment_groups(model) if section is None else []
+        if len(groups) > 1 and any(label in {"Pressure", "Specimen temperature", "Reference temperature"}
+                                   for _, _, label in groups):
+            inspect = st.selectbox("Highlight assignment", ("All assignments", *(group[2] for group in groups)))
+            if inspect != "All assignments":
+                groups = [group for group in groups if group[2] == inspect]
+        fig = viewport(points, faces, edges, units, view_id, groups=groups)
+        st.plotly_chart(fig, width="stretch", theme=None, config={"displaylogo": False})
+        return
+    field_data = contour(field, result, inputs.young_mpa, units, offsets, owners)
+    values, association, unit, signed = field_data
+    visible_values = values[np.unique(faces)] if association == "vertex" else values
+    limits = color_limits(visible_values, signed)
+    offsets = offsets * (scale * units.length_factor)
+    figure = viewport(points + offsets, faces, edges, units, view_id, field_data=(*field_data, limits))
+    autoplay = st.session_state.get("playback_result") is not result
+    st.iframe(playback_html(figure, points, offsets, edges, autoplay=autoplay),
+              height=555, alt="3D analysis result playback")
+    st.session_state["playback_result"] = result
+    _, _, low, high = limits
+    st.caption(f"Range at 100% · Low {low:.4g} {unit} · High {high:.4g} {unit}")
+    if inputs.environment.temperature is None:
+        st.caption("21 snapshots show the static response as the prescribed conditions go from 0% to 100%.")
+    else:
+        st.caption("21 snapshots scale the loads and temperature change together.")
+
+
+def show_strength_check(result, units):
+    with st.expander("Material strength check"):
+        check = st.selectbox("Compare stress with", LIMIT_OPTIONS)
+        if check == "Off":
+            return
+        key = f"strength_limit_display_{units.stress}"
+        default = st.session_state.get("strength_limit_mpa", 0.0) * units.stress_factor
+
+        def remember_limit():
+            st.session_state["strength_limit_mpa"] = st.session_state[key] / units.stress_factor
+
+        strength = st.number_input(f"Material limit ({units.stress})", min_value=0.0, value=default, step=1.0,
+                                   key=key, on_change=remember_limit,
+                                   help="Enter a measured or specified limit for your material and condition.")
+        if not strength:
+            st.info("Enter a positive material limit to check the full-load stress.")
+            return
+    yielding = check == LIMIT_OPTIONS[1]
+    stress = result.max_von_mises_mpa if yielding else float(principal_field(result).max())
+    stress *= units.stress_factor
+    if stress > strength:
+        criterion = "yield strength" if yielding else "tensile strength"
+        st.error(f"Stress exceeds {criterion}. Peak {stress:.4g} {units.stress} exceeds your limit of "
+                 f"{strength:.4g} {units.stress}. The elastic result cannot predict behavior beyond that limit.")
+    else:
+        st.success(f"Peak {stress:.4g} {units.stress} is within the entered limit of {strength:.4g} {units.stress}.")
+
+
+def show_validation_results(name, mesh, result, inputs, units):
+    from validation_presets import validation_comparisons
+
+    checks = validation_comparisons(name, mesh, result, inputs.young_mpa, inputs.poisson,
+                                    inputs.force_n, inputs.environment)
+    if checks:
+        st.markdown("**Analytical comparison**")
+        conversion = {"mm": (units.length_factor, units.length), "N": (units.force_factor, units.force),
+                      "MPa": (units.stress_factor, units.stress), "mm/mm": (1e6, "µε")}
+        rows = []
+        for check in checks:
+            factor, unit = conversion.get(check.unit, (1.0, check.unit))
+            rows.append({"Quantity": check.label, "Model": f"{check.actual * factor:.5g}",
+                         "Equation": f"{check.expected * factor:.5g}", "Unit": unit, "Comparison": check.note})
+        st.table(rows)
 
 
 def main():
@@ -437,51 +619,21 @@ def main():
         if selection.display is None:
             st.info("Upload a geometry file, open a mesh, or select an example.")
         else:
-            st.subheader("Model viewer")
-            summary_mesh = mesh if mesh is not None else selection.display
-            st.text(f"{summary_mesh.name}  ·  {len(summary_mesh.nodes):,} nodes  ·  "
-                    f"{len(summary_mesh.tetrahedra):,} tetrahedra")
-            options = ["Setup", "Displacement", "von Mises stress"] if result is not None else ["Setup"]
-            field = st.radio("View field", options, index=0 if result is None else 1, horizontal=True)
-            show_edges = st.checkbox("Show mesh edges", value=True)
-            scale = 0.0
-            if result is not None and field != "Setup" and result.max_displacement_mm > 0:
-                extent = max(float(np.ptp(mesh.nodes, axis=0).max()), 1.e-12)
-                recommended = min(10_000.0, max(1.0, 0.12 * extent / result.max_displacement_mm))
-                scale = st.slider("Displayed deformation scale", 0.0, float(max(10, np.ceil(recommended * 2))),
-                                  float(np.round(recommended, 1)), help="Scales the shape in the viewer only.")
-            model_to_draw = selection.display if field == "Setup" else mesh
-            plotted_result = None if field == "Setup" else result
-            if plotted_result is None:
-                st.plotly_chart(viewport(model_to_draw, None, field, scale, show_edges, selection.view_id),
-                                width="stretch", theme=None, config={"displaylogo": False})
-            else:
-                edges = mesh_edges(mesh.boundary_faces) if show_edges else np.empty((0, 2), dtype=int)
-                figure = viewport(mesh, result, field, scale, show_edges, selection.view_id, edge_nodes=edges)
-                autoplay = st.session_state.get("playback_result") is not result
-                html = playback_html(figure, mesh.nodes, scale * result.displacement_mm, edges, autoplay=autoplay)
-                st.iframe(html, height=555, alt="3D analysis result playback")
-                st.session_state["playback_result"] = result
-                if inputs.environment.temperature is None:
-                    st.caption("Playback shows 21 snapshots from zero to full applied load. The analysis is static.")
-                else:
-                    st.caption("Playback scales the loads and temperature change together over 21 static snapshots.")
-            if field == "Setup":
-                st.caption("Teal marks fixed surfaces. Amber marks loaded surfaces. Blue locates a CAD surface.")
-            elif field == "von Mises stress":
-                if mesh.tetrahedra.shape[1] == 10:
-                    st.caption("Each colored face shows the highest corner von Mises stress of its element. "
-                               "The peak metric includes interior elements.")
-                else:
-                    st.caption("Color shows element stress on exterior faces. The peak metric includes interior elements.")
+            units = UNIT_SYSTEMS[st.selectbox("Display units", tuple(UNIT_SYSTEMS))]
+            show_view(selection, result, inputs, units)
     if mesh is not None and result is not None:
         st.subheader("Results")
         a, b, c = st.columns(3)
-        a.metric("Peak displacement", f"{result.max_displacement_mm:.4g} mm")
-        b.metric("Peak von Mises stress", f"{result.max_von_mises_mpa:.4g} MPa")
-        c.metric("Support reaction magnitude", f"{np.linalg.norm(result.reaction_n):.4g} N")
-        reaction = ", ".join(f"{value:.4g}" for value in result.reaction_n)
-        st.caption(f"Support reaction (X, Y, Z) = ({reaction}) N · Free-DOF residual {result.residual_n:.3g} N")
+        a.metric("Peak displacement", f"{result.max_displacement_mm * units.length_factor:.4g} {units.length}")
+        b.metric("Peak von Mises stress", f"{result.max_von_mises_mpa * units.stress_factor:.4g} {units.stress}")
+        c.metric("Support reaction magnitude", f"{np.linalg.norm(result.reaction_n) * units.force_factor:.4g} {units.force}")
+        reaction = ", ".join(f"{value * units.force_factor:.4g}" for value in result.reaction_n)
+        residual = result.residual_n * units.force_factor
+        st.caption(f"Support reaction (X, Y, Z) = ({reaction}) {units.force} · Free-DOF residual {residual:.3g} {units.force}")
+        if inputs.validation_name is not None:
+            show_validation_results(inputs.validation_name, mesh, result, inputs, units)
+        show_strength_check(result, units)
+        st.caption("CSV and JSON downloads use mm, N, and MPa.")
         result_downloads(mesh, result, inputs)
     st.caption("Model assumptions · Small deformation, one uniform isotropic material, and linear elastic statics.")
 

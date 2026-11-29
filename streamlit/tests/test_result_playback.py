@@ -33,7 +33,7 @@ class ResultPlaybackTests(unittest.TestCase):
         np.testing.assert_allclose(np.array(config["offsets"]).T, scale * result.displacement_mm)
         np.testing.assert_allclose(config["intensity"], np.linalg.norm(result.displacement_mm, axis=1))
 
-        next(w for w in page.radio if w.label == "View field").set_value("von Mises stress").run()
+        next(w for w in page.selectbox if w.label == "View field").set_value("von Mises stress").run()
         self.assertFalse(page.exception)
         stress = player_config(page)
         self.assertFalse(stress["autoplay"])
