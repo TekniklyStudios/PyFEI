@@ -245,7 +245,7 @@ def cad_selection(order: str) -> MeshSelection:
     size = st.number_input("Target element size (mm)", min_value=0.05, max_value=1.0e5,
                            value=5.0, step=0.5, format="%.3f",
                            help=("Controls interior element size. STL surface triangles stay fixed. "
-                                 "The app retries automatically if it cannot read the generated STL mesh."
+                                 "If meshing fails, the app can retry from a different orientation."
                                  if extension == ".stl" else "A smaller size usually produces more tetrahedra."))
     scale = 1.0
     if extension == ".stl":

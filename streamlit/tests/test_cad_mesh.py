@@ -104,26 +104,35 @@ class CadMeshTests(unittest.TestCase):
                 self._check_cube(mesh, 10)
                 self.assertEqual(facet_keys(mesh.nodes[mesh.triangles]), facet_keys(source))
 
-    def test_stl_recovers_from_incomplete_output_with_same_facets(self):
+    def test_stl_recovers_from_missing_mesh_node_with_same_facets(self):
         self._require_gmsh()
         launch = cad_mesh._launch_gmsh
         attempts = []
 
         def run(directory, timeout):
             script = (directory / "mesh.geo").read_text(encoding="ascii")
-            attempts.append((directory, timeout, "ClassifySurfaces" in script))
+            payload = (directory / "part.stl").read_bytes()
+            triangles = np.frombuffer(payload, dtype=cad_mesh._STL_RECORD, offset=84)["vertices"]
+            attempts.append((directory, timeout, "ClassifySurfaces" in script, triangles))
+            path = launch(directory, timeout)
             if len(attempts) == 1:
-                path = directory / "part.msh"
-                path.write_text("$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n4\n", encoding="ascii")
-                return path
-            return launch(directory, timeout)
+                lines = path.read_text(encoding="ascii").splitlines()
+                start, count = cad_mesh._msh_section(lines, "Elements")
+                for index in range(start, start + count):
+                    fields = lines[index].split()
+                    if fields[1] == "4":
+                        lines[index] = " ".join([*fields[:-1], "0"])
+                        break
+                path.write_text("\n".join(lines) + "\n", encoding="ascii")
+            return path
 
         with patch.object(cad_mesh, "_launch_gmsh", side_effect=run), self.assertLogs("cad_mesh", level="WARNING") as logs:
             mesh = generate_mesh(_cube_stl(binary=True), ".stl", 5)
         self.assertEqual([attempt[2] for attempt in attempts], [True, False])
         self.assertNotEqual(attempts[0][0], attempts[1][0])
         self.assertLess(attempts[1][1], attempts[0][1])
-        self.assertIn("node table", logs.output[0])
+        np.testing.assert_array_equal(attempts[1][3], attempts[0][3][..., (2, 0, 1)])
+        self.assertIn("element references a missing node", logs.output[0])
         self._check_cube(mesh, 10)
         self.assertEqual(len(np.unique(mesh.patch_ids)), 6)
         expected = {tuple(sorted(map(tuple, _CORNERS[list(face)]))) for face in _TRIANGLES}

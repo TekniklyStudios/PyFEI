@@ -41,12 +41,16 @@ class CadMeshError(ValueError):
     """The uploaded part could not be converted to a solve mesh."""
 
 
-class _MeshReadError(CadMeshError):
+class _InvalidVolumeMesh(CadMeshError):
+    """A validated shell still needs a successful volume fill."""
+
+
+class _MeshReadError(_InvalidVolumeMesh):
     """Distinguish unreadable output from a valid mesh that exceeds browser limits."""
 
     def __init__(self, stage: str):
-        self.stage = stage
-        super().__init__("The mesher returned an unreadable volume mesh. Try a STEP export or upload a mesh JSON.")
+        super().__init__(f"The mesher returned an unreadable volume mesh ({stage}). "
+                         "Try a STEP export or upload a mesh JSON.")
 
 
 @dataclass(frozen=True)
@@ -200,6 +204,7 @@ If (width > 32 * {size:.17g})
 EndIf
 Mesh 3;
 Save "part.msh";
+Exit;
 """
     return mesh_options + geometry + mesh_commands
 
@@ -241,7 +246,9 @@ def _launch_gmsh(directory: Path, timeout: float) -> Path:
             raise CadMeshError("Gmsh is missing a native dependency on the website's host.")
         if b"overlapping facets" in diagnostics.lower():
             raise CadMeshError("Surface triangles overlap. Try a fresh STEP export or repair the intersecting faces in CAD.")
-        raise CadMeshError("Gmsh could not fill this solid. Check for open seams, overlaps, or very small features.")
+        if b"Assertion" in diagnostics and b"meshGRegionBoundaryRecovery" in diagnostics:
+            raise _InvalidVolumeMesh("Gmsh stopped during volume meshing. Try a STEP export or upload a mesh JSON.")
+        raise _InvalidVolumeMesh("Gmsh could not fill this solid. Check for open seams, overlaps, or very small features.")
     if path.stat().st_size > MAX_OUTPUT_BYTES:
         raise CadMeshError("The generated mesh is too large. Increase the mesh size or simplify the part.")
     return path
@@ -308,14 +315,14 @@ def _read_msh(path: Path, name: str, *, stl: bool = False) -> CadMesh:
     if len(cells) > MAX_ELEMENTS:
         raise _mesh_limit(f"Generated mesh has {len(cells):,} tetrahedra. The limit is {MAX_ELEMENTS:,}.", stl=stl)
     if not cells or not faces:
-        raise CadMeshError("Meshing did not produce tetrahedra and a closed exterior.")
+        raise _InvalidVolumeMesh("Meshing did not produce tetrahedra and a closed exterior.")
     tetrahedra = np.asarray(cells, dtype=np.int64)
     triangles = np.asarray(faces, dtype=np.int64)
     if tetrahedra.shape != (len(cells), 4) or triangles.shape != (len(faces), 3):
         raise CadMeshError("Meshing returned unsupported element types.")
     used = np.unique(tetrahedra)
     if not np.isin(triangles, used).all():
-        raise CadMeshError("Some surface triangles do not belong to the solid volume.")
+        raise _InvalidVolumeMesh("Some surface triangles do not belong to the solid volume.")
     points = points[used]
     tetrahedra = np.searchsorted(used, tetrahedra)
     if np.max(np.abs(points)) > 1.0e7 or len(np.unique(points, axis=0)) != len(points):
@@ -327,20 +334,20 @@ def _read_msh(path: Path, name: str, *, stl: bool = False) -> CadMesh:
         raise CadMeshError("Meshing found tetrahedra below the minimum element size.")
     relative_det = np.linalg.det(edges / scales[:, None, None])
     if np.any(np.abs(relative_det) <= 1e-8) or not np.isfinite(relative_det).all():
-        raise CadMeshError("Meshing returned collapsed tetrahedra. Simplify small features before uploading.")
+        raise _InvalidVolumeMesh("Meshing returned collapsed tetrahedra. Simplify small features before uploading.")
     inverted = relative_det < 0
     tetrahedra[inverted] = tetrahedra[inverted][:, [0, 2, 1, 3]]
     try:
         exterior, _ = _boundary(tetrahedra)
     except ValueError as error:
-        raise CadMeshError(str(error)) from error
+        raise _InvalidVolumeMesh(str(error)) from error
     labels = {tuple(sorted(face)): tag for face, tag in zip(faces, patch_ids)}
     if len(labels) != len(faces) or len(faces) != len(exterior):
-        raise CadMeshError("The CAD surfaces do not match the tetrahedral mesh boundary.")
+        raise _InvalidVolumeMesh("The CAD surfaces do not match the tetrahedral mesh boundary.")
     try:
         patches = np.array([labels[tuple(sorted(face))] for face in used[exterior]], dtype=np.int64)
     except KeyError as error:
-        raise CadMeshError("The CAD surfaces do not match the tetrahedral mesh boundary.") from error
+        raise _InvalidVolumeMesh("The CAD surfaces do not match the tetrahedral mesh boundary.") from error
     for array in (points, tetrahedra, exterior, patches):
         array.setflags(write=False)
     return CadMesh(points, tetrahedra, exterior, patches, name)
@@ -356,7 +363,7 @@ def _verify_stl_exterior(mesh: CadMesh, payload: bytes) -> None:
         original, meshed = np.sort(ids.reshape(-1, 3), axis=1).reshape(2, len(expected), 3)
         if np.array_equal(original[np.lexsort(original.T)], meshed[np.lexsort(meshed.T)]):
             return
-    raise CadMeshError("Meshing could not preserve the STL surface triangles. Try a clean, watertight STL export or STEP.")
+    raise _InvalidVolumeMesh("Meshing could not preserve the STL surface triangles. Try a watertight STL export or STEP.")
 
 
 def _stl_surface_patches(mesh: CadMesh) -> np.ndarray:
@@ -386,11 +393,24 @@ def _mesh_with_gmsh(directory: Path, payload: bytes, suffix: str, size: float, d
     remaining = deadline - monotonic()
     if remaining <= 0:
         raise CadMeshError("Meshing reached its time limit. Try a larger mesh size or simplify the part.")
-    try:
-        return _read_msh(_launch_gmsh(directory, remaining), "STL solid" if stl else "STEP solid", stl=stl)
-    except _MeshReadError as error:
-        _LOG.warning("Unreadable %s meshing output (%s).", "STL" if stl else "STEP", error.stage)
-        raise
+    path = _launch_gmsh(directory, remaining)
+    return _read_msh(path, "STL solid" if stl else "STEP solid", stl=stl)
+
+
+def _rotate_stl_axes(payload: bytes) -> bytes:
+    """Cycle x, y, z without rounding coordinates or reversing the facet winding."""
+    facets = np.frombuffer(payload, dtype=_STL_RECORD, offset=84).copy()
+    facets["vertices"] = facets["vertices"][..., (2, 0, 1)]
+    facets["normal"] = facets["normal"][..., (2, 0, 1)]
+    return payload[:84] + facets.tobytes()
+
+
+def _check_stl_volume(mesh: CadMesh, payload: bytes, expected_volume: float) -> None:
+    _verify_stl_exterior(mesh, payload)
+    vertices = mesh.nodes[mesh.tetrahedra]
+    volume = float(np.linalg.det(vertices[:, 1:] - vertices[:, :1]).sum() / 6)
+    if not math.isclose(volume, expected_volume, rel_tol=1e-4):
+        raise _InvalidVolumeMesh("Meshing changed the STL's enclosed volume. Try a STEP export or upload a mesh JSON.")
 
 
 def generate_mesh(payload: bytes, extension: str, mesh_size_mm: float, *, stl_scale: float = 1.0) -> CadMesh:
@@ -413,28 +433,27 @@ def generate_mesh(payload: bytes, extension: str, mesh_size_mm: float, *, stl_sc
                 raise CadMeshError("Mesh size is too small for these dimensions. Increase it or verify the STL units.")
         else:
             _check_step(payload)
-        recovered_stl = False
         with tempfile.TemporaryDirectory(prefix="pyfei-mesh-") as folder:
             directory = Path(folder)
             deadline = monotonic() + CAD_TIMEOUT_SECONDS
             try:
                 mesh = _mesh_with_gmsh(directory / "primary", payload, suffix, mesh_size_mm, deadline)
-            except _MeshReadError:
+                if original_volume is not None:
+                    _check_stl_volume(mesh, payload, original_volume)
+                return mesh
+            except _InvalidVolumeMesh as error:
                 if original_volume is None or monotonic() >= deadline:
                     raise
-                # Fill the unclassified shell on retry. Recover the selectable
-                # patches only after confirming the boundary matches the STL.
-                mesh = _mesh_with_gmsh(directory / "retry", payload, suffix, mesh_size_mm, deadline, classify_stl=False)
-                recovered_stl = True
-        if original_volume is not None:
-            _verify_stl_exterior(mesh, payload)
-            tetra = mesh.nodes[mesh.tetrahedra]
-            volume = float(np.linalg.det(tetra[:, 1:] - tetra[:, :1]).sum() / 6)
-            if not math.isclose(volume, original_volume, rel_tol=1e-4):
-                raise CadMeshError("Meshing changed the STL's enclosed volume. Repair the surface before uploading.")
-            if recovered_stl:
-                mesh = replace(mesh, patch_ids=_stl_surface_patches(mesh))
-        return mesh
+                # Gmsh's discrete boundary recovery can fail on an axis-aligned
+                # shell. Retry with a proper rotation that preserves each facet.
+                _LOG.warning("Retrying STL volume meshing after the first mesh failed (%s).", error)
+                mesh = _mesh_with_gmsh(directory / "retry", _rotate_stl_axes(payload), suffix, mesh_size_mm,
+                                       deadline, classify_stl=False)
+                points = mesh.nodes[:, (1, 2, 0)]
+                points.setflags(write=False)
+                mesh = replace(mesh, nodes=points)
+            _check_stl_volume(mesh, payload, original_volume)
+            return replace(mesh, patch_ids=_stl_surface_patches(mesh))
     except OSError as error:
         raise CadMeshError("The mesher could not use its temporary working directory.") from error
     finally:
