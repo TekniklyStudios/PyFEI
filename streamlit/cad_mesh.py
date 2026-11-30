@@ -2,10 +2,11 @@
 
 The subprocess receives a fixed script and a geometry file under a fixed name.
 The browser never executes an uploaded file as a Gmsh script. The result is a
-validated Tet4 mesh with exterior triangles grouped by Gmsh surface ID.
+validated Tet4 mesh with selectable exterior surface patches.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import logging
 import math
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from time import monotonic
 
 import numpy as np
 from scipy import sparse
@@ -30,12 +32,21 @@ MAX_STL_TRIANGLES = 20_000
 CAD_TIMEOUT_SECONDS = 25
 MAX_OUTPUT_BYTES = 8 * 1024**2
 _MESHER = threading.BoundedSemaphore(1)
+_LOG = logging.getLogger(__name__)
 _STL_RECORD = np.dtype([("normal", "<f4", 3), ("vertices", "<f4", (3, 3)), ("attribute", "<u2")])
 _VERTEX = re.compile(r"\s*vertex\s+(\S+)\s+(\S+)\s+(\S+)\s*", re.IGNORECASE)
 
 
 class CadMeshError(ValueError):
     """The uploaded part could not be converted to a solve mesh."""
+
+
+class _MeshReadError(CadMeshError):
+    """Distinguish unreadable output from a valid mesh that exceeds browser limits."""
+
+    def __init__(self, stage: str):
+        self.stage = stage
+        super().__init__("The mesher returned an unreadable volume mesh. Try a STEP export or upload a mesh JSON.")
 
 
 @dataclass(frozen=True)
@@ -146,7 +157,7 @@ def _check_step(payload: bytes) -> None:
         raise CadMeshError("Upload a self-contained STEP without reference sections.")
 
 
-def _geo_script(extension: str, size: float) -> str:
+def _geo_script(extension: str, size: float, *, classify_stl: bool = True) -> str:
     mesh_options = f"""
 Mesh.CharacteristicLengthMin = {size:.17g};
 Mesh.CharacteristicLengthMax = {size:.17g};
@@ -160,9 +171,10 @@ General.NumThreads = 1;
     if extension == ".stl":
         # We already have the STL's boundary mesh. Classify sharp edges for
         # picking, without splitting patches for a new 2D remesh.
-        geometry = """
-Merge "part.stl";
-ClassifySurfaces {40 * Pi / 180, 1, 0, Pi};
+        geometry = 'Merge "part.stl";\n'
+        if classify_stl:
+            geometry += "ClassifySurfaces {40 * Pi / 180, 1, 0, Pi};\n"
+        geometry += """
 Surface Loop(1000000) = Surface{:};
 Volume(1000000) = {1000000};
 Mesh.MeshOnlyEmpty = 1;
@@ -192,8 +204,8 @@ Save "part.msh";
     return mesh_options + geometry + mesh_commands
 
 
-def _launch_gmsh(directory: Path) -> Path:
-    command = _gmsh_command() + ["mesh.geo", "-0", "-nopopup", "-v", "2", "-nt", "1"]
+def _launch_gmsh(directory: Path, timeout: float) -> Path:
+    command = _gmsh_command() + ["mesh.geo", "-0", "-format", "msh2", "-nopopup", "-v", "2", "-nt", "1"]
     if sys.platform.startswith("linux"):
         # Apply Linux resource limits in a fresh process before replacing its
         # image, avoiding fork hooks in the threaded Streamlit process.
@@ -207,12 +219,12 @@ def _launch_gmsh(directory: Path) -> Path:
         command = [sys.executable, "-I", "-B", "-c", limits, *command]
     keys = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TMP", "TEMP", "LD_LIBRARY_PATH"}
     environment = {key: value for key, value in os.environ.items() if key.upper() in keys}
-    environment.update(HOME=str(directory), USERPROFILE=str(directory), OMP_NUM_THREADS="1")
+    environment.update(HOME=str(directory), USERPROFILE=str(directory), OMP_NUM_THREADS="1", LC_ALL="C")
     log = directory / "gmsh.log"
     try:
         with log.open("wb") as output:
             completed = subprocess.run(command, cwd=directory, env=environment, stdin=subprocess.DEVNULL,
-                                       stdout=output, stderr=subprocess.STDOUT, timeout=CAD_TIMEOUT_SECONDS)
+                                       stdout=output, stderr=subprocess.STDOUT, timeout=timeout)
     except subprocess.TimeoutExpired as error:
         raise CadMeshError("Meshing reached its time limit. Try a larger mesh size or simplify the part.") from error
     except OSError as error:
@@ -242,31 +254,44 @@ def _mesh_limit(message: str, *, stl: bool) -> CadMeshError:
     return CadMeshError(f"{message} Increase the element size.")
 
 
+def _msh_section(lines: list[str], name: str) -> tuple[int, int]:
+    marker = lines.index(f"${name}")
+    count = int(lines[marker + 1])
+    start = marker + 2
+    if count < 0 or lines[start + count] != f"$End{name}":
+        raise ValueError("Incomplete MSH section.")
+    return start, count
+
+
 def _read_msh(path: Path, name: str, *, stl: bool = False) -> CadMesh:
     """Read the bounded ASCII MSH 2.2 output produced by our fixed script."""
+    stage = "file encoding"
     try:
-        lines = path.read_text(encoding="ascii").splitlines()
-        marker = lines.index("$Nodes")
-        node_count = int(lines[marker + 1])
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+        stage = "mesh format header"
+        if lines[0] != "$MeshFormat" or lines[1].split() != ["2.2", "0", "8"] or lines[2] != "$EndMeshFormat":
+            raise ValueError("Expected ASCII MSH 2.2.")
+        stage = "node table"
+        start, node_count = _msh_section(lines, "Nodes")
         if node_count < 4:
             raise CadMeshError("Meshing did not produce enough nodes to fill the solid.")
         if node_count > MAX_NODES:
             raise _mesh_limit(f"Generated mesh has {node_count:,} nodes. The limit is {MAX_NODES:,}.", stl=stl)
-        records = [line.split() for line in lines[marker + 2 : marker + 2 + node_count]]
+        records = [line.split() for line in lines[start : start + node_count]]
         node_ids = {int(fields[0]): index for index, fields in enumerate(records)}
         points = np.array([[float(value) for value in fields[1:]] for fields in records], dtype=np.float64)
         if len(node_ids) != node_count or points.shape != (node_count, 3) or not np.isfinite(points).all():
             raise CadMeshError("Meshing returned invalid coordinates.")
-        marker = lines.index("$Elements")
-        element_count = int(lines[marker + 1])
+        stage = "element table"
+        start, element_count = _msh_section(lines, "Elements")
         faces, cells, patch_ids = [], [], []
-        for line in lines[marker + 2 : marker + 2 + element_count]:
+        for line in lines[start : start + element_count]:
             fields = list(map(int, line.split()))
             kind, tag_count = fields[1:3]
             if kind not in (2, 4):
                 continue
-            if tag_count < 2:
-                raise CadMeshError("Meshing output is missing surface labels.")
+            if tag_count < 2 or len(fields) != 3 + tag_count + (3 if kind == 2 else 4):
+                raise ValueError("Invalid triangle or tetrahedron record.")
             nodes = [node_ids[tag] for tag in fields[3 + tag_count :]]
             if kind == 2:
                 faces.append(nodes)
@@ -275,8 +300,10 @@ def _read_msh(path: Path, name: str, *, stl: bool = False) -> CadMesh:
                 cells.append(nodes)
     except CadMeshError:
         raise
-    except (OSError, ValueError, KeyError, IndexError, OverflowError) as error:
-        raise CadMeshError("Meshing output could not be read. Try a larger mesh size.") from error
+    except KeyError as error:
+        raise _MeshReadError("element references a missing node") from error
+    except (OSError, ValueError, IndexError, OverflowError) as error:
+        raise _MeshReadError(stage) from error
 
     if len(cells) > MAX_ELEMENTS:
         raise _mesh_limit(f"Generated mesh has {len(cells):,} tetrahedra. The limit is {MAX_ELEMENTS:,}.", stl=stl)
@@ -332,6 +359,40 @@ def _verify_stl_exterior(mesh: CadMesh, payload: bytes) -> None:
     raise CadMeshError("Meshing could not preserve the STL surface triangles. Try a clean, watertight STL export or STEP.")
 
 
+def _stl_surface_patches(mesh: CadMesh) -> np.ndarray:
+    """Group the verified STL exterior at edges with a dihedral angle up to 40 degrees."""
+    faces = mesh.triangles
+    edges = np.sort(faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1)
+    pairs = np.lexsort(edges.T).reshape(-1, 2) // 3
+    vertices = mesh.nodes[faces]
+    normals = np.cross(vertices[:, 1] - vertices[:, 0], vertices[:, 2] - vertices[:, 0])
+    normals /= np.linalg.norm(normals, axis=1)[:, None]
+    left, right = pairs.T
+    smooth = np.einsum("ij,ij->i", normals[left], normals[right]) >= math.cos(math.radians(40))
+    graph = sparse.coo_matrix((np.ones(smooth.sum()), (left[smooth], right[smooth])),
+                              shape=(len(faces), len(faces))).tocsr()
+    _, labels = connected_components(graph, directed=False)
+    patches = labels.astype(np.int64) + 1
+    patches.setflags(write=False)
+    return patches
+
+
+def _mesh_with_gmsh(directory: Path, payload: bytes, suffix: str, size: float, deadline: float,
+                    *, classify_stl: bool = True) -> CadMesh:
+    directory.mkdir()
+    stl = suffix == ".stl"
+    (directory / ("part.stl" if stl else "part.step")).write_bytes(payload)
+    (directory / "mesh.geo").write_text(_geo_script(suffix, size, classify_stl=classify_stl), encoding="ascii")
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise CadMeshError("Meshing reached its time limit. Try a larger mesh size or simplify the part.")
+    try:
+        return _read_msh(_launch_gmsh(directory, remaining), "STL solid" if stl else "STEP solid", stl=stl)
+    except _MeshReadError as error:
+        _LOG.warning("Unreadable %s meshing output (%s).", "STL" if stl else "STEP", error.stage)
+        raise
+
+
 def generate_mesh(payload: bytes, extension: str, mesh_size_mm: float, *, stl_scale: float = 1.0) -> CadMesh:
     """Mesh one solid with a target edge length in mm and preserve region labels."""
     suffix = "." + extension.lower().lstrip(".") if isinstance(extension, str) else ""
@@ -352,19 +413,27 @@ def generate_mesh(payload: bytes, extension: str, mesh_size_mm: float, *, stl_sc
                 raise CadMeshError("Mesh size is too small for these dimensions. Increase it or verify the STL units.")
         else:
             _check_step(payload)
-        filename = "part.stl" if suffix == ".stl" else "part.step"
-        name = "STL solid" if suffix == ".stl" else "STEP solid"
+        recovered_stl = False
         with tempfile.TemporaryDirectory(prefix="pyfei-mesh-") as folder:
             directory = Path(folder)
-            (directory / filename).write_bytes(payload)
-            (directory / "mesh.geo").write_text(_geo_script(suffix, mesh_size_mm), encoding="ascii")
-            mesh = _read_msh(_launch_gmsh(directory), name, stl=suffix == ".stl")
+            deadline = monotonic() + CAD_TIMEOUT_SECONDS
+            try:
+                mesh = _mesh_with_gmsh(directory / "primary", payload, suffix, mesh_size_mm, deadline)
+            except _MeshReadError:
+                if original_volume is None or monotonic() >= deadline:
+                    raise
+                # Fill the unclassified shell on retry. Recover the selectable
+                # patches only after confirming the boundary matches the STL.
+                mesh = _mesh_with_gmsh(directory / "retry", payload, suffix, mesh_size_mm, deadline, classify_stl=False)
+                recovered_stl = True
         if original_volume is not None:
             _verify_stl_exterior(mesh, payload)
             tetra = mesh.nodes[mesh.tetrahedra]
             volume = float(np.linalg.det(tetra[:, 1:] - tetra[:, :1]).sum() / 6)
             if not math.isclose(volume, original_volume, rel_tol=1e-4):
                 raise CadMeshError("Meshing changed the STL's enclosed volume. Repair the surface before uploading.")
+            if recovered_stl:
+                mesh = replace(mesh, patch_ids=_stl_surface_patches(mesh))
         return mesh
     except OSError as error:
         raise CadMeshError("The mesher could not use its temporary working directory.") from error

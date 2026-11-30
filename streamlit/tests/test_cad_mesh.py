@@ -7,9 +7,11 @@ import struct
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
+import cad_mesh
 from cad_assign import assign_patches
 from cad_mesh import CadMeshError, _gmsh_command, generate_mesh
 from compute_protocol import job_fingerprint, make_job, parse_result, solve_job
@@ -101,6 +103,31 @@ class CadMeshTests(unittest.TestCase):
                 mesh = generate_mesh(payload, ".stl", size)
                 self._check_cube(mesh, 10)
                 self.assertEqual(facet_keys(mesh.nodes[mesh.triangles]), facet_keys(source))
+
+    def test_stl_recovers_from_incomplete_output_with_same_facets(self):
+        self._require_gmsh()
+        launch = cad_mesh._launch_gmsh
+        attempts = []
+
+        def run(directory, timeout):
+            script = (directory / "mesh.geo").read_text(encoding="ascii")
+            attempts.append((directory, timeout, "ClassifySurfaces" in script))
+            if len(attempts) == 1:
+                path = directory / "part.msh"
+                path.write_text("$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n4\n", encoding="ascii")
+                return path
+            return launch(directory, timeout)
+
+        with patch.object(cad_mesh, "_launch_gmsh", side_effect=run), self.assertLogs("cad_mesh", level="WARNING") as logs:
+            mesh = generate_mesh(_cube_stl(binary=True), ".stl", 5)
+        self.assertEqual([attempt[2] for attempt in attempts], [True, False])
+        self.assertNotEqual(attempts[0][0], attempts[1][0])
+        self.assertLess(attempts[1][1], attempts[0][1])
+        self.assertIn("node table", logs.output[0])
+        self._check_cube(mesh, 10)
+        self.assertEqual(len(np.unique(mesh.patch_ids)), 6)
+        expected = {tuple(sorted(map(tuple, _CORNERS[list(face)]))) for face in _TRIANGLES}
+        self.assertEqual({tuple(sorted(map(tuple, face))) for face in mesh.nodes[mesh.triangles]}, expected)
 
     def test_step_retains_dimensions_and_boundary_patches(self):
         command = self._require_gmsh()
