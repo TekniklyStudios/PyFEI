@@ -5,7 +5,7 @@
 ## Import and mesh a solid
 
 1. Under **Mesh source**, select **Upload CAD**. Use a watertight STL or a STEP file containing one closed solid (`.step` or `.stp`). Choose the source units for STL. The CAD importer converts STEP coordinates to millimeters.
-2. Choose a target element size and select **Generate mesh**. Increase the element size if the generated mesh exceeds the chosen solver's limit. **Tet10** adds straight-edge midside nodes.
+2. Choose a target element size and select **Generate mesh**. With STL, the size controls the interior and the original surface triangles stay in place. If the element count stops decreasing, use a coarser STL export or try STEP. **Tet10** adds straight-edge midside nodes.
 3. In **Setup → Exterior**, choose **Surface** or **Triangle**. Click the 3D model or select a boundary in the dropdown. The selection highlights in blue. Choose a destination under **Assign to**, then click **Assign selection**. Assignment lists let you review or remove boundaries.
 4. Add a fixed support and choose a material. Assign a loaded boundary when you enter a nonzero force. Set all force components to zero for an environment-only run.
 

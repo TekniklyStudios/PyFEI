@@ -244,7 +244,8 @@ def cad_selection(order: str) -> MeshSelection:
         return EMPTY_SELECTION
     size = st.number_input("Target element size (mm)", min_value=0.05, max_value=1.0e5,
                            value=5.0, step=0.5, format="%.3f",
-                           help="A smaller size usually produces more tetrahedra.")
+                           help=("Controls interior element size. The triangles in the STL remain fixed."
+                                 if extension == ".stl" else "A smaller size usually produces more tetrahedra."))
     scale = 1.0
     if extension == ".stl":
         unit = st.selectbox("STL source units", tuple(STL_UNITS), help="STL files carry no unit metadata.")

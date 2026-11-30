@@ -158,10 +158,11 @@ Mesh.Binary = 0;
 General.NumThreads = 1;
 """
     if extension == ".stl":
+        # We already have the STL's boundary mesh. Classify sharp edges for
+        # picking, without splitting patches for a new 2D remesh.
         geometry = """
 Merge "part.stl";
-ClassifySurfaces {40 * Pi / 180, 1, 1, Pi};
-CreateGeometry;
+ClassifySurfaces {40 * Pi / 180, 1, 0, Pi};
 Surface Loop(1000000) = Surface{:};
 Volume(1000000) = {1000000};
 Mesh.MeshOnlyEmpty = 1;
@@ -234,14 +235,23 @@ def _launch_gmsh(directory: Path) -> Path:
     return path
 
 
-def _read_msh(path: Path, name: str) -> CadMesh:
+def _mesh_limit(message: str, *, stl: bool) -> CadMeshError:
+    if stl:
+        return CadMeshError(f"{message} Try a larger element size for the interior. If the count stays high, "
+                            "export a coarser watertight STL or upload a STEP file.")
+    return CadMeshError(f"{message} Increase the element size.")
+
+
+def _read_msh(path: Path, name: str, *, stl: bool = False) -> CadMesh:
     """Read the bounded ASCII MSH 2.2 output produced by our fixed script."""
     try:
         lines = path.read_text(encoding="ascii").splitlines()
         marker = lines.index("$Nodes")
         node_count = int(lines[marker + 1])
-        if not 4 <= node_count <= MAX_NODES:
-            raise CadMeshError(f"Generated mesh exceeds the {MAX_NODES:,}-node limit or is empty. Increase the mesh size.")
+        if node_count < 4:
+            raise CadMeshError("Meshing did not produce enough nodes to fill the solid.")
+        if node_count > MAX_NODES:
+            raise _mesh_limit(f"Generated mesh has {node_count:,} nodes. The limit is {MAX_NODES:,}.", stl=stl)
         records = [line.split() for line in lines[marker + 2 : marker + 2 + node_count]]
         node_ids = {int(fields[0]): index for index, fields in enumerate(records)}
         points = np.array([[float(value) for value in fields[1:]] for fields in records], dtype=np.float64)
@@ -269,7 +279,7 @@ def _read_msh(path: Path, name: str) -> CadMesh:
         raise CadMeshError("Meshing output could not be read. Try a larger mesh size.") from error
 
     if len(cells) > MAX_ELEMENTS:
-        raise CadMeshError(f"The mesh exceeds {MAX_ELEMENTS:,} tetrahedra. Increase the mesh size.")
+        raise _mesh_limit(f"Generated mesh has {len(cells):,} tetrahedra. The limit is {MAX_ELEMENTS:,}.", stl=stl)
     if not cells or not faces:
         raise CadMeshError("Meshing did not produce tetrahedra and a closed exterior.")
     tetrahedra = np.asarray(cells, dtype=np.int64)
@@ -309,6 +319,19 @@ def _read_msh(path: Path, name: str) -> CadMesh:
     return CadMesh(points, tetrahedra, exterior, patches, name)
 
 
+def _verify_stl_exterior(mesh: CadMesh, payload: bytes) -> None:
+    """Require the same STL facets after meshing, independent of winding and order."""
+    expected = np.frombuffer(payload, dtype=_STL_RECORD, offset=84)["vertices"]
+    actual = mesh.nodes[mesh.triangles].astype(np.float32)
+    if len(actual) == len(expected):
+        # Compare vertices at the precision of the normalized binary STL.
+        _, ids = np.unique(np.concatenate((expected, actual)).reshape(-1, 3), axis=0, return_inverse=True)
+        original, meshed = np.sort(ids.reshape(-1, 3), axis=1).reshape(2, len(expected), 3)
+        if np.array_equal(original[np.lexsort(original.T)], meshed[np.lexsort(meshed.T)]):
+            return
+    raise CadMeshError("Meshing could not preserve the STL surface triangles. Try a clean, watertight STL export or STEP.")
+
+
 def generate_mesh(payload: bytes, extension: str, mesh_size_mm: float, *, stl_scale: float = 1.0) -> CadMesh:
     """Mesh one solid with a target edge length in mm and preserve region labels."""
     suffix = "." + extension.lower().lstrip(".") if isinstance(extension, str) else ""
@@ -335,8 +358,9 @@ def generate_mesh(payload: bytes, extension: str, mesh_size_mm: float, *, stl_sc
             directory = Path(folder)
             (directory / filename).write_bytes(payload)
             (directory / "mesh.geo").write_text(_geo_script(suffix, mesh_size_mm), encoding="ascii")
-            mesh = _read_msh(_launch_gmsh(directory), name)
+            mesh = _read_msh(_launch_gmsh(directory), name, stl=suffix == ".stl")
         if original_volume is not None:
+            _verify_stl_exterior(mesh, payload)
             tetra = mesh.nodes[mesh.tetrahedra]
             volume = float(np.linalg.det(tetra[:, 1:] - tetra[:, :1]).sum() / 6)
             if not math.isclose(volume, original_volume, rel_tol=1e-4):

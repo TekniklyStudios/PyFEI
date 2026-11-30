@@ -81,6 +81,26 @@ class CadMeshTests(unittest.TestCase):
             with self.subTest(binary=binary, scale=scale):
                 mesh = generate_mesh(_cube_stl(binary=binary), ".stl", 5 * scale, stl_scale=scale)
                 self._check_cube(mesh, 10 * scale)
+                self.assertEqual(len(mesh.triangles), len(_TRIANGLES))
+
+    def test_stl_size_does_not_retessellate_the_exterior(self):
+        self._require_gmsh()
+        facets = _CORNERS[np.asarray(_TRIANGLES)]
+        a, b, c = np.moveaxis(facets, 1, 0)
+        ab, bc, ca = (a + b) / 2, (b + c) / 2, (c + a) / 2
+        source = np.concatenate((np.stack((a, ab, ca), axis=1), np.stack((ab, b, bc), axis=1),
+                                 np.stack((ca, bc, c), axis=1), np.stack((ab, bc, ca), axis=1)))
+        records = [struct.pack("<12fH", 0, 0, 0, *face.ravel(), 0) for face in source]
+        payload = b"synthetic subdivided cube".ljust(80, b"\0") + struct.pack("<I", len(source)) + b"".join(records)
+
+        def facet_keys(triangles):
+            return {tuple(sorted(map(tuple, face))) for face in triangles}
+
+        for size in (2.0, 5555.0):
+            with self.subTest(size=size):
+                mesh = generate_mesh(payload, ".stl", size)
+                self._check_cube(mesh, 10)
+                self.assertEqual(facet_keys(mesh.nodes[mesh.triangles]), facet_keys(source))
 
     def test_step_retains_dimensions_and_boundary_patches(self):
         command = self._require_gmsh()
